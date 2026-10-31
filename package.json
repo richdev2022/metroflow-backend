@@ -1,0 +1,97 @@
+{
+  "name": "fusion-starter",
+  "private": true,
+  "type": "module",
+  "pkg": {
+    "scripts": [
+      "dist/server/**/*.js"
+    ]
+  },
+  "scripts": {
+    "dev": "tsx watch server/node-build.ts",
+    "generate-swagger": "tsx scripts/generate-swagger.ts",
+    "build": "npm run generate-swagger && vite build --config vite.config.server.ts",
+    "start": "node dist/server/node-build.mjs",
+    "test": "vitest --run",
+    "format.fix": "prettier --write .",
+    "typecheck": "tsc"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1079.0",
+    "@aws-sdk/s3-request-presigner": "^3.1079.0",
+    "@google/genai": "^1.35.0",
+    "@netlify/blobs": "^6.2.0",
+    "@prisma/client": "5.19.0",
+    "@sentry/node": "^10.63.0",
+    "@sentry/tracing": "^7.120.4",
+    "@socket.io/redis-adapter": "^8.3.0",
+    "@types/bcrypt": "^6.0.0",
+    "@types/nodemailer": "^8.0.2",
+    "@types/pdfkit": "^0.17.4",
+    "axios": "^1.7.5",
+    "bcrypt": "^6.0.0",
+    "bcryptjs": "^3.0.3",
+    "bullmq": "^5.79.2",
+    "dotenv": "^17.2.1",
+    "exceljs": "^4.4.0",
+    "express": "^5.1.0",
+    "form-data": "^4.0.6",
+    "ioredis": "^5.11.1",
+    "livekit-server-sdk": "^2.19.1",
+    "mediasoup": "^3.14.19",
+    "multer": "^2.0.2",
+    "node-cron": "^4.2.1",
+    "nodemailer": "^10.1.0",
+    "openai": "^6.16.0",
+    "pdfkit": "^0.17.2",
+    "pg": "^8.11.3",
+    "serverless-http": "^3.2.0",
+    "socket.io": "^4.8.3",
+    "swagger-jsdoc": "^6.2.8",
+    "swagger-ui-express": "^5.0.0",
+    "web-push": "^3.6.7",
+    "winston": "^3.19.0",
+    "winston-daily-rotate-file": "^5.0.0",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/bcryptjs": "^3.0.0",
+    "@types/cors": "^2.8.19",
+    "@types/express": "^5.0.3",
+    "@types/form-data": "^2.5.2",
+    "@types/multer": "^2.0.0",
+    "@types/node": "^24.2.1",
+    "@types/swagger-jsdoc": "^6.0.4",
+    "@types/swagger-ui-express": "^4.1.6",
+    "@types/web-push": "^3.6.4",
+    "cors": "^2.8.5",
+    "globals": "^16.3.0",
+    "prettier": "^3.6.2",
+    "prisma": "5.19.0",
+    "tsx": "^4.20.3",
+    "typescript": "^5.9.2",
+    "vite": "^7.1.2",
+    "vitest": "^5.0.4"
+  },
+  "packageManager": "pnpm@10.14.0+sha512.ad27a79641b49c3e481a16a805baa71817a04bbe06a38d17e60e2eaee83f6a146c6a688125f5792e48dd5ba30e7da52a5cda4c3992b9ccf333f9ce223af84748",
+  "allowScripts": {
+    "@google/genai@1.52.0": true,
+    "@prisma/client@5.19.0": true,
+    "@prisma/engines@5.19.0": true,
+    "@scarf/scarf@1.4.0": true,
+    "bcrypt@6.0.0": true,
+    "esbuild@0.28.2": true,
+    "mediasoup@3.27.1": true,
+    "msgpackr-extract@3.0.4": true,
+    "prisma@5.19.0": true,
+    "protobufjs@7.6.6": true
+  },
+  "overrides": {
+    "uuid": "^11.1.1"
+  },
+  "pnpm": {
+    "overrides": {
+      "uuid": "^11.1.1"
+    }
+  }
+}

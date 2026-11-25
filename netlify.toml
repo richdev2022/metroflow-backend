@@ -1,0 +1,6 @@
+[functions]
+  node_bundler = "esbuild"
+
+[[scheduled]]
+  path = "/.netlify/functions/process-product-doc-jobs"
+  schedule = "*/2 * * * *"

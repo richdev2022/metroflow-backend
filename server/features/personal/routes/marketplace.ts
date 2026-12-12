@@ -10,6 +10,7 @@ import { uploadMediaBuffer } from "../../../services/media-upload";
 import { upload } from "../../../middleware/upload";
 import { createNotification } from "../../../services/notifications";
 import { getBoostPricing, estimateReach, getActiveBoostMap } from "./social";
+import { maybeApplyRoundUp } from "./roundup";
 
 /**
  * MARKETPLACE — Facebook-Marketplace-style buying + selling (mounted at
@@ -72,6 +73,81 @@ function mapListingRow(l: any, boost?: any, saved = false) {
     saved,
     seller: { id: l.seller_id, name: l.seller_name, photo: l.seller_photo, logo_url: l.seller_photo },
     created_at: l.created_at,
+  };
+}
+
+const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+function firstImage(images: unknown): string | null {
+  if (Array.isArray(images)) {
+    const first = images.find((x) => typeof x === "string" && x.length > 0);
+    return typeof first === "string" ? first : null;
+  }
+  return null;
+}
+
+/**
+ * Clean order DTO for the mobile Orders/Sales tabs (and the web owner
+ * surfaces, which keep their legacy key names). Rules:
+ *   · DECIMAL columns arrive from pg as strings — every money field ships as
+ *     a number so clients never render "12000.00" raw or `₦NaN`.
+ *   · Missing/null fields are null (never undefined) and image lists are
+ *     always arrays — a listing without images must not crash a tab.
+ *   · Delivery info carries the ETA + weekday name WHEN the order record has
+ *     one (delivery_eta); empty otherwise. Both flat keys (web) and the
+ *     nested `delivery` object (mobile) are provided.
+ */
+function mapOrderRow(o: any, viewer: "buyer" | "seller") {
+  const images = Array.isArray(o.listing_images)
+    ? o.listing_images.filter((x: unknown): x is string => typeof x === "string" && x.length > 0)
+    : [];
+  const rawEta = o.delivery_eta ? new Date(o.delivery_eta) : null;
+  const eta = rawEta && !isNaN(rawEta.getTime()) ? rawEta : null;
+  const etaIso = eta ? eta.toISOString() : null;
+  const etaDay = eta ? WEEKDAYS[eta.getUTCDay()] : null;
+  return {
+    id: o.id,
+    reference: o.reference || null,
+    listing_id: o.listing_id || null,
+    // Item
+    title: o.listing_name || null,
+    listing_name: o.listing_name || null,
+    image: firstImage(images),
+    image_url: firstImage(images),
+    images,
+    listing_images: images,
+    // Money
+    price: Number(o.unit_price) || 0,
+    unit_price: Number(o.unit_price) || 0,
+    total: Number(o.total) || 0,
+    fee: Number(o.fee) || 0,
+    quantity: Number(o.quantity) || 1,
+    currency: o.currency || "NGN",
+    status: o.status || null,
+    // Counterparty — the OTHER side of THIS viewer's role, plus the flat
+    // seller_name/buyer_name keys the web + mobile already render.
+    counterparty:
+      viewer === "buyer"
+        ? { id: o.seller_id || null, name: o.seller_name || null }
+        : { id: o.buyer_id || null, name: o.buyer_name || null },
+    seller: { id: o.seller_id || null, name: o.seller_name || null },
+    buyer: { id: o.buyer_id || null, name: o.buyer_name || null },
+    seller_name: o.seller_name || null,
+    buyer_name: o.buyer_name || null,
+    // Delivery — ETA + day only when the record carries one.
+    delivery_address: o.delivery_address || null,
+    delivery_phone: o.delivery_phone || null,
+    delivery_eta: etaIso,
+    delivery_eta_day: etaDay,
+    delivery: {
+      address: o.delivery_address || null,
+      phone: o.delivery_phone || null,
+      eta: etaIso,
+      eta_day: etaDay,
+    },
+    payment_released_at: o.payment_released_at || null,
+    created_at: o.created_at,
+    updated_at: o.updated_at,
   };
 }
 
@@ -268,48 +344,110 @@ router.get("/:id", authenticateToken, async (req: AuthenticatedRequest, res) => 
   }
 });
 
-router.put("/:id", authenticateToken, async (req: AuthenticatedRequest, res) => {
+router.put("/:id", authenticateToken, marketUpload, async (req: AuthenticatedRequest, res) => {
   try {
-    const own = await query(`SELECT id FROM market_listings WHERE id = $1 AND seller_id = $2`, [req.params.id, req.user!.userId]);
+    // Ownership check — also fetch the existing images JSONB so we can MERGE
+    // (append new uploads) and/or subtract `remove_images` on this edit. The
+    // mobile seller sheet previously had to delete + re-create the whole
+    // listing just to change photos; this PUT now accepts the same multipart
+    // contract as POST (fields `images` | `media`, ≤10 files each).
+    const own = await query(
+      `SELECT id, images FROM market_listings WHERE id = $1 AND seller_id = $2`,
+      [req.params.id, req.user!.userId],
+    );
     if (!own.rows.length) return res.status(404).json({ success: false, error: "Listing not found (or not yours)" });
+    const existingImages: string[] = Array.isArray(own.rows[0]?.images)
+      ? (own.rows[0].images as unknown[]).filter((u): u is string => typeof u === "string" && u.length > 0)
+      : [];
+
+    // Normalize uploaded files: upload.fields() yields { images?: [], media?: [] }.
+    // Mirror the POST create route's normalization verbatim.
+    const rawFiles = req.files as
+      | unknown
+      | { [field: string]: Express.Multer.File[] };
+    const files: Express.Multer.File[] = Array.isArray(rawFiles)
+      ? (rawFiles as Express.Multer.File[])
+      : [
+          ...((rawFiles as { [field: string]: Express.Multer.File[] })?.images ?? []),
+          ...((rawFiles as { [field: string]: Express.Multer.File[] })?.media ?? []),
+        ];
+
+    // `remove_images` is a JSON array of URLs the seller wants dropped from the
+    // listing. Accept either a parsed array (JSON body) or a JSON-encoded
+    // string (multipart). Malformed payloads are silently ignored.
+    const removeSet = new Set<string>();
+    try {
+      const raw = (req.body as any)?.remove_images;
+      if (raw) {
+        const parsed: unknown = typeof raw === "string" ? JSON.parse(raw) : raw;
+        if (Array.isArray(parsed)) {
+          for (const u of parsed) if (typeof u === "string" && u.length > 0) removeSet.add(u);
+        }
+      }
+    } catch { /* ignore bad remove_images payload */ }
+
+    // Merge: existing − remove + new uploads (de-duplicated, capped at 10).
+    let merged: string[] = existingImages.filter((u) => !removeSet.has(u));
+    for (const f of files.slice(0, 10)) {
+      if (merged.length >= 10) break;
+      try {
+        const up = await uploadMediaBuffer({ buffer: f.buffer, originalname: f.originalname, mimeType: f.mimetype, folder: "marketplace", userId: req.user!.userId });
+        if (up?.url && !merged.includes(up.url)) merged.push(up.url);
+      } catch (e: any) {
+        console.warn("marketplace PUT image upload failed:", e?.message);
+      }
+    }
+
+    // Only persist the images column when there is something to change — keeps
+    // the text-only edit path (no files, no remove_images) byte-for-byte the
+    // same as before, so existing PUT callers see no behaviour drift.
+    const shouldWriteImages = files.length > 0 || removeSet.size > 0;
+
     const b = req.body || {};
     const deliveryFeeNum = Number(b.delivery_fee);
+    const setClauses: string[] = [
+      "name = COALESCE($2, name)",
+      "description = COALESCE($3, description)",
+      "category = COALESCE($4, category)",
+      "price = COALESCE($5, price)",
+      "location_text = COALESCE($6, location_text)",
+      "stock = COALESCE($7, stock)",
+      "status = COALESCE($8, status)",
+      "brand = COALESCE($9, brand)",
+      "model = COALESCE($10, model)",
+      "warranty_note = COALESCE($11, warranty_note)",
+      "pickup_ok = COALESCE($12, pickup_ok)",
+      "delivery_ok = COALESCE($13, delivery_ok)",
+      "delivery_fee = COALESCE($14, delivery_fee)",
+    ];
+    const params: any[] = [
+      req.params.id,
+      b.name ? String(b.name).slice(0, 160) : null,
+      b.description !== undefined ? (b.description ? String(b.description).slice(0, 4000) : null) : null,
+      MARKET_CATEGORIES.includes(b.category) ? b.category : null,
+      Number.isFinite(Number(b.price)) && Number(b.price) > 0 ? Number(b.price) : null,
+      b.location_text !== undefined ? (b.location_text ? String(b.location_text).slice(0, 160) : null) : null,
+      b.stock !== undefined && b.stock !== null && b.stock !== "" ? Math.max(0, Number(b.stock)) : null,
+      ["active", "sold"].includes(b.status) ? b.status : null,
+      b.brand ? String(b.brand).slice(0, 80) : null,
+      b.model ? String(b.model).slice(0, 80) : null,
+      b.warranty_note ? String(b.warranty_note).slice(0, 200) : null,
+      typeof b.pickup_ok === "boolean" ? b.pickup_ok : (b.pickup_ok === "true" ? true : b.pickup_ok === "false" ? false : null),
+      typeof b.delivery_ok === "boolean" ? b.delivery_ok : (b.delivery_ok === "true" ? true : b.delivery_ok === "false" ? false : null),
+      Number.isFinite(deliveryFeeNum) && deliveryFeeNum >= 0 ? Math.round(deliveryFeeNum * 100) / 100 : null,
+    ];
+    if (shouldWriteImages) {
+      params.push(JSON.stringify(merged));
+      setClauses.push(`images = $${params.length}::jsonb`);
+    }
+    setClauses.push("updated_at = CURRENT_TIMESTAMP");
     await query(
-      `UPDATE market_listings SET
-         name = COALESCE($2, name),
-         description = COALESCE($3, description),
-         category = COALESCE($4, category),
-         price = COALESCE($5, price),
-         location_text = COALESCE($6, location_text),
-         stock = COALESCE($7, stock),
-         status = COALESCE($8, status),
-         brand = COALESCE($9, brand),
-         model = COALESCE($10, model),
-         warranty_note = COALESCE($11, warranty_note),
-         pickup_ok = COALESCE($12, pickup_ok),
-         delivery_ok = COALESCE($13, delivery_ok),
-         delivery_fee = COALESCE($14, delivery_fee),
-         updated_at = CURRENT_TIMESTAMP
-       WHERE id = $1`,
-      [
-        req.params.id,
-        b.name ? String(b.name).slice(0, 160) : null,
-        b.description !== undefined ? (b.description ? String(b.description).slice(0, 4000) : null) : null,
-        MARKET_CATEGORIES.includes(b.category) ? b.category : null,
-        Number.isFinite(Number(b.price)) && Number(b.price) > 0 ? Number(b.price) : null,
-        b.location_text !== undefined ? (b.location_text ? String(b.location_text).slice(0, 160) : null) : null,
-        b.stock !== undefined && b.stock !== null && b.stock !== "" ? Math.max(0, Number(b.stock)) : null,
-        ["active", "sold"].includes(b.status) ? b.status : null,
-        b.brand ? String(b.brand).slice(0, 80) : null,
-        b.model ? String(b.model).slice(0, 80) : null,
-        b.warranty_note ? String(b.warranty_note).slice(0, 200) : null,
-        typeof b.pickup_ok === "boolean" ? b.pickup_ok : (b.pickup_ok === "true" ? true : b.pickup_ok === "false" ? false : null),
-        typeof b.delivery_ok === "boolean" ? b.delivery_ok : (b.delivery_ok === "true" ? true : b.delivery_ok === "false" ? false : null),
-        Number.isFinite(deliveryFeeNum) && deliveryFeeNum >= 0 ? Math.round(deliveryFeeNum * 100) / 100 : null,
-      ],
+      `UPDATE market_listings SET ${setClauses.join(", ")} WHERE id = $1`,
+      params,
     );
-    res.json({ success: true, message: "Listing updated" });
-  } catch {
+    res.json({ success: true, message: "Listing updated", data: { images: merged } });
+  } catch (e: any) {
+    console.error("marketplace PUT error:", e?.message);
     res.status(500).json({ success: false, error: "Could not update listing" });
   }
 });
@@ -429,6 +567,18 @@ router.post("/:id/buy", authenticateToken, requirePersonalKyc(), checkSubscripti
       message: `Your listing "${l.name}" was purchased. Ship it and confirm the order to get paid.`,
       type: "marketplace",
     }).catch(() => {});
+
+    // ROUND-UP AUTO-SAVE: spare change on a completed NGN purchase lands in
+    // the buyer's vault. Best-effort — maybeApplyRoundUp never throws.
+    if (String(wallet.currency || "").toUpperCase() === "NGN") {
+      maybeApplyRoundUp({
+        userId,
+        amount: total,
+        sourceType: "marketplace",
+        sourceReference: reference,
+      });
+    }
+
     res.status(201).json({ success: true, data: { order: r.rows[0], listing: { id: l.id, name: l.name } } });
   } catch (e: any) {
     console.error("marketplace buy error:", e?.message);
@@ -446,9 +596,10 @@ router.get("/orders/mine", authenticateToken, async (req: AuthenticatedRequest, 
        WHERE o.buyer_id = $1 ORDER BY o.created_at DESC LIMIT 100`,
       [req.user!.userId],
     );
-    res.json({ success: true, data: { orders: r.rows } });
-  } catch {
-    res.status(500).json({ success: false, error: "Could not load orders" });
+    res.json({ success: true, data: { orders: r.rows.map((o: any) => mapOrderRow(o, "buyer")) } });
+  } catch (e: any) {
+    console.error("marketplace orders error:", e?.message);
+    res.status(500).json({ success: false, error: "Could not load orders", data: { orders: [] } });
   }
 });
 
@@ -462,9 +613,10 @@ router.get("/sales/mine", authenticateToken, async (req: AuthenticatedRequest, r
        WHERE o.seller_id = $1 ORDER BY o.created_at DESC LIMIT 100`,
       [req.user!.userId],
     );
-    res.json({ success: true, data: { sales: r.rows } });
-  } catch {
-    res.status(500).json({ success: false, error: "Could not load sales" });
+    res.json({ success: true, data: { sales: r.rows.map((o: any) => mapOrderRow(o, "seller")) } });
+  } catch (e: any) {
+    console.error("marketplace sales error:", e?.message);
+    res.status(500).json({ success: false, error: "Could not load sales", data: { sales: [] } });
   }
 });
 

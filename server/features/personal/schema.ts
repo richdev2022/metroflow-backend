@@ -316,6 +316,10 @@ export async function ensurePersonalSchema(): Promise<void> {
   await query(`CREATE INDEX IF NOT EXISTS idx_social_post_views_post ON social_post_views(post_id, viewed_at DESC)`);
   await query(`CREATE INDEX IF NOT EXISTS idx_social_post_views_author_day ON social_post_views(author_id, day)`);
   await query(`CREATE INDEX IF NOT EXISTS idx_social_post_views_day ON social_post_views(day)`);
+  // Feed ranking queries per-viewer state (seen-post penalty + tag interest
+  // affinity) filter by viewer_id — without this index every feed request
+  // scanned the whole view ledger.
+  await query(`CREATE INDEX IF NOT EXISTS idx_social_post_views_viewer ON social_post_views(viewer_id, post_id)`);
 
   // Multi-media posts — a post may carry up to 10 photos/videos in an ordered
   // carousel. `social_posts.image_url`/`video_url` stay populated with the
@@ -333,6 +337,26 @@ export async function ensurePersonalSchema(): Promise<void> {
     )
   `);
   await query(`CREATE INDEX IF NOT EXISTS idx_social_post_media_post ON social_post_media(post_id, position)`);
+  // Post music for CATALOG tracks (Audius): catalog picks have no
+  // social_sounds row, so the picked track's stream URL + title + mix volumes
+  // ride directly on the video media row and are echoed by the feed — that's
+  // what makes feed playback work for catalog tracks. Server sounds keep
+  // using social_post_media.sound_id (added in the SOUNDS section below).
+  await query(`ALTER TABLE social_post_media ADD COLUMN IF NOT EXISTS sound_url TEXT`);
+  await query(`ALTER TABLE social_post_media ADD COLUMN IF NOT EXISTS sound_title VARCHAR(200)`);
+  await query(`ALTER TABLE social_post_media ADD COLUMN IF NOT EXISTS music_volume NUMERIC DEFAULT 0.8`);
+  await query(`ALTER TABLE social_post_media ADD COLUMN IF NOT EXISTS video_volume NUMERIC DEFAULT 1.0`);
+  // Music SEGMENT (clip) — the composer lets the author pick WHICH part of
+  // the attached track plays. Start/duration (ms) ride on the media row next
+  // to the sound fields so feed viewers replay the chosen part.
+  // Aliases kept in lockstep: mobile sends music_*_ms / clip_*_ms, the web
+  // composer sends music_*_ms + clip_*_ms, older clients send sound_*_ms.
+  await query(`ALTER TABLE social_post_media ADD COLUMN IF NOT EXISTS sound_start_ms INTEGER`);
+  await query(`ALTER TABLE social_post_media ADD COLUMN IF NOT EXISTS sound_duration_ms INTEGER`);
+  await query(`ALTER TABLE social_post_media ADD COLUMN IF NOT EXISTS music_start_ms INT`);
+  await query(`ALTER TABLE social_post_media ADD COLUMN IF NOT EXISTS music_duration_ms INT`);
+  await query(`ALTER TABLE social_post_media ADD COLUMN IF NOT EXISTS clip_start_ms INT`);
+  await query(`ALTER TABLE social_post_media ADD COLUMN IF NOT EXISTS clip_duration_ms INT`);
 
   // Saved posts — Facebook-style collections. A user files any post into one
   // or more named folders ("Videos", "Photos", or their own creations);
@@ -557,11 +581,27 @@ export async function ensurePersonalSchema(): Promise<void> {
   // 'column "host_id" does not exist', silently killing the whole personal
   // schema step (masked on the original deployment by a manual ALTER).
   await query(`ALTER TABLE live_sessions ADD COLUMN IF NOT EXISTS host_id UUID`);
-  await query(`UPDATE live_sessions SET host_id = host_user_id WHERE host_id IS NULL AND host_user_id IS NOT NULL`);
-  // Legacy NOT NULL host_user_id would reject personal-live inserts that only
-  // set host_id ("null value in column host_user_id violates not-null
-  // constraint") — relax it; new rows always set host_id.
-  await query(`ALTER TABLE live_sessions ALTER COLUMN host_user_id DROP NOT NULL`);
+  // The backfill/relax below only applies to databases where the lean
+  // ensureLiveSchema table exists (it declares host_user_id NOT NULL). The
+  // ORIGINAL production table (call-room origin) has host_id but NEVER had
+  // host_user_id — running the backfill unconditionally threw 42703, which
+  // aborted the WHOLE ensurePersonalSchema step (fault-isolated, so masked)
+  // and silently skipped every later statement — the Round-Up / Splits /
+  // Pots / Cheers / Live-Shop tables shipped missing in production (found
+  // 2026-11-07: "Could not load your splits" / "Could not create the pot").
+  // Guard on the actual column so both shapes (lean + legacy) survive.
+  const legacyHostCol = await query(
+    `SELECT 1 FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'live_sessions' AND column_name = 'host_user_id'
+      LIMIT 1`
+  );
+  if (legacyHostCol.rows.length) {
+    await query(`UPDATE live_sessions SET host_id = host_user_id WHERE host_id IS NULL AND host_user_id IS NOT NULL`);
+    // Legacy NOT NULL host_user_id would reject personal-live inserts that only
+    // set host_id ("null value in column host_user_id violates not-null
+    // constraint") — relax it; new rows always set host_id.
+    await query(`ALTER TABLE live_sessions ALTER COLUMN host_user_id DROP NOT NULL`);
+  }
   await query(`ALTER TABLE live_sessions ADD COLUMN IF NOT EXISTS description TEXT`);
   await query(`ALTER TABLE live_sessions ADD COLUMN IF NOT EXISTS category VARCHAR(40) NOT NULL DEFAULT 'general'`);
   await query(`ALTER TABLE live_sessions ADD COLUMN IF NOT EXISTS pinned_message TEXT`);
@@ -718,6 +758,10 @@ export async function ensurePersonalSchema(): Promise<void> {
   `);
   await query(`CREATE INDEX IF NOT EXISTS idx_market_orders_buyer ON market_orders(buyer_id)`);
   await query(`CREATE INDEX IF NOT EXISTS idx_market_orders_seller ON market_orders(seller_id)`);
+  // Delivery ETA (idempotent ladder) — sellers can stamp an estimated delivery
+  // date on an order; the orders/sales DTOs surface it (plus the weekday name)
+  // whenever it is present and stay null otherwise.
+  await query(`ALTER TABLE market_orders ADD COLUMN IF NOT EXISTS delivery_eta TIMESTAMP`);
 
   await query(`
     CREATE TABLE IF NOT EXISTS market_saves (
@@ -814,6 +858,32 @@ export async function ensurePersonalSchema(): Promise<void> {
     )
   `);
   await query(`CREATE INDEX IF NOT EXISTS idx_crypto_sales_user ON crypto_sales(user_id)`);
+
+  // SCHEMA DRIFT GUARD — live installs created crypto_sales from an older
+  // version of this file; CREATE TABLE IF NOT EXISTS never upgrades an
+  // existing table, so the sell flow's newer columns threw "column does not
+  // exist" on EVERY sale right after the wallet debit (production incident
+  // 2026-11-06). Additive ALTERs bring any vintage of the table up to the
+  // code's contract.
+  const cryptoSalesDrift: Array<[string, string]> = [
+    ["provider", "VARCHAR(20) NOT NULL DEFAULT 'bitnob'"],
+    ["provider_reference", "VARCHAR(160)"],
+    ["settlement_currency", "VARCHAR(5) NOT NULL DEFAULT 'NGN'"],
+    ["rate", "DECIMAL(18,6)"],
+    ["bank_code", "VARCHAR(20)"],
+    ["bank_name", "VARCHAR(120)"],
+    ["account_number", "VARCHAR(30)"],
+    ["account_name", "VARCHAR(160)"],
+    ["beneficiary", "JSONB"],
+    ["status", "VARCHAR(24) NOT NULL DEFAULT 'pending'"],
+    ["provider_response", "JSONB"],
+    ["failure_reason", "TEXT"],
+    ["completed_at", "TIMESTAMP"],
+    ["refunded_at", "TIMESTAMP"],
+  ];
+  for (const [col, def] of cryptoSalesDrift) {
+    await query(`ALTER TABLE crypto_sales ADD COLUMN IF NOT EXISTS ${col} ${def}`);
+  }
 
   await query(`
     CREATE TABLE IF NOT EXISTS virtual_cards (
@@ -999,6 +1069,33 @@ export async function ensurePersonalSchema(): Promise<void> {
   // TikTok-style PK: the host picks the gifting multiplier (x1–x5) when the
   // battle starts; the HUD shows it and gift scoring multiplies by it.
   await query(`ALTER TABLE live_battles ADD COLUMN IF NOT EXISTS multiplier NUMERIC(4,1) NOT NULL DEFAULT 2`);
+
+  // HOST-vs-HOST BATTLE INVITES — the matchmaking lobby that runs BEFORE a PK
+  // battle starts. A live host challenges another user; the invite sits in
+  // `pending` until the opponent accepts (both live ids get linked),
+  // declines, or the challenger cancels. Pending invites older than 10
+  // minutes are expired by the routes that list them.
+  // NOTE: this is deliberately a SEPARATE table from `live_battles` above —
+  // that one stores the gift-scored PK match itself (session_a_id NOT NULL,
+  // status pending|active|ended) and its lifecycle/shape does not fit the
+  // invite lobby.
+  await query(`
+    CREATE TABLE IF NOT EXISTS live_battle_invites (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      challenger_id UUID NOT NULL,
+      opponent_id UUID NOT NULL,
+      challenger_live_id UUID NOT NULL,               -- live_sessions.id of the challenger
+      opponent_live_id UUID,                          -- live_sessions.id of the opponent (set on accept)
+      status VARCHAR(16) NOT NULL DEFAULT 'pending',  -- pending | accepted | declined | cancelled | expired
+      reason TEXT,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      CONSTRAINT live_battle_invites_not_self CHECK (challenger_id <> opponent_id)
+    )
+  `);
+  await query(`CREATE INDEX IF NOT EXISTS idx_live_battle_invites_opponent ON live_battle_invites(opponent_id, status, created_at DESC)`);
+  await query(`CREATE INDEX IF NOT EXISTS idx_live_battle_invites_challenger ON live_battle_invites(challenger_id, status, created_at DESC)`);
+  await query(`CREATE INDEX IF NOT EXISTS idx_live_battle_invites_challenger_live ON live_battle_invites(challenger_live_id)`);
 
   // Per-streamer earnings pocket. available = total_earned − total_withdrawn.
   await query(`
@@ -1267,6 +1364,24 @@ export async function ensurePersonalSchema(): Promise<void> {
   await query(`ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS text_color VARCHAR(20)`);
   await query(`ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS font VARCHAR(24) DEFAULT 'default'`);
   await query(`ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS text_align VARCHAR(10) DEFAULT 'center'`);
+  // Story music: catalog tracks have no social_sounds row, so the picked
+  // track's stream URL + title + mix volumes ride directly on the story row
+  // and are echoed back by shapeStory — that's what makes viewers hear the
+  // track the author attached (the mobile viewer already reads these keys).
+  await query(`ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS sound_url TEXT`);
+  await query(`ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS sound_title VARCHAR(200)`);
+  await query(`ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS music_volume DOUBLE PRECISION DEFAULT 0.8`);
+  await query(`ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS video_volume DOUBLE PRECISION DEFAULT 1.0`);
+  // Music SEGMENT (clip) — the composer picks WHICH part of the attached
+  // track plays; stored on the story row next to the sound fields so viewers
+  // replay the chosen part. Alias union: sound_*_ms (older clients),
+  // music_*_ms / clip_*_ms (current mobile + web composers).
+  await query(`ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS sound_start_ms INTEGER`);
+  await query(`ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS sound_duration_ms INTEGER`);
+  await query(`ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS music_start_ms INT`);
+  await query(`ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS music_duration_ms INT`);
+  await query(`ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS clip_start_ms INT`);
+  await query(`ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS clip_duration_ms INT`);
 
   await query(`
     CREATE TABLE IF NOT EXISTS social_story_views (
@@ -1340,5 +1455,410 @@ export async function ensurePersonalSchema(): Promise<void> {
   await query(`CREATE INDEX IF NOT EXISTS idx_live_viewers_active ON live_viewers(session_id, left_at, last_seen_at)`);
   await query(`ALTER TABLE live_sessions ADD COLUMN IF NOT EXISTS unique_viewers INTEGER NOT NULL DEFAULT 0`);
 
-  console.log("[Migrations] Personal (identity + bills + savings + social + live + marketplace + boosts + commerce + donations + groups/pages + stories + sounds + tags) schema applied");
+  // ---------------------------------------------------------------------
+  // ROUND-UP AUTO-SAVE — spare-change saving into goal vaults. Every
+  // personal NGN spend (bills, transfers, marketplace, gift cards) rounds
+  // up to the next `round_to` step; the change (× multiplier) is debited
+  // from the wallet and credited to the user's chosen vault. Idempotent:
+  // one ledger row per source reference.
+  // ---------------------------------------------------------------------
+  await query(`
+    CREATE TABLE IF NOT EXISTS roundup_settings (
+      user_id UUID PRIMARY KEY,
+      enabled BOOLEAN NOT NULL DEFAULT FALSE,
+      multiplier INTEGER NOT NULL DEFAULT 1,          -- 1x | 2x | 3x
+      round_to INTEGER NOT NULL DEFAULT 100,          -- NGN step: 100 | 200 | 500
+      vault_id UUID REFERENCES savings_vaults(id) ON DELETE SET NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  await query(`CREATE INDEX IF NOT EXISTS idx_roundup_settings_vault ON roundup_settings(vault_id)`);
+  await query(`
+    CREATE TABLE IF NOT EXISTS roundup_ledger (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id UUID NOT NULL,
+      vault_id UUID,
+      source_type VARCHAR(40) NOT NULL,               -- bill | transfer | marketplace | giftcard | airtime | data
+      source_reference VARCHAR(255) NOT NULL,
+      source_amount DECIMAL(15,2) NOT NULL,
+      round_up DECIMAL(15,2) NOT NULL,
+      currency VARCHAR(3) NOT NULL DEFAULT 'NGN',
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE (user_id, source_reference)
+    )
+  `);
+  await query(`CREATE INDEX IF NOT EXISTS idx_roundup_ledger_user ON roundup_ledger(user_id, created_at DESC)`);
+
+  // ---------------------------------------------------------------------
+  // SPLIT BILLS — divide an expense across contacts; each participant pays
+  // their share from their own wallet; creator sees who has paid.
+  // ---------------------------------------------------------------------
+  await query(`
+    CREATE TABLE IF NOT EXISTS splits (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      creator_id UUID NOT NULL,
+      title VARCHAR(140) NOT NULL,
+      description TEXT,
+      currency VARCHAR(3) NOT NULL DEFAULT 'NGN',
+      total_amount DECIMAL(15,2) NOT NULL,
+      status VARCHAR(20) NOT NULL DEFAULT 'pending',  -- pending | settled | cancelled
+      context VARCHAR(20),                            -- direct | group | page
+      context_id UUID,
+      share_token VARCHAR(64) UNIQUE,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      settled_at TIMESTAMP
+    )
+  `);
+  await query(`CREATE INDEX IF NOT EXISTS idx_splits_creator ON splits(creator_id, created_at DESC)`);
+  await query(`
+    CREATE TABLE IF NOT EXISTS split_participants (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      split_id UUID NOT NULL REFERENCES splits(id) ON DELETE CASCADE,
+      user_id UUID NOT NULL,
+      share_amount DECIMAL(15,2) NOT NULL,
+      status VARCHAR(20) NOT NULL DEFAULT 'pending',  -- pending | paid | declined
+      paid_at TIMESTAMP,
+      paid_reference VARCHAR(255) UNIQUE,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE (split_id, user_id)
+    )
+  `);
+  await query(`CREATE INDEX IF NOT EXISTS idx_split_participants_user ON split_participants(user_id, status)`);
+
+  // Email invites for split participants who don't have a Metricorex account
+  // yet — mirrors savings_circle_invites: created alongside the split, shown
+  // as "Invited" chips in the client, and merged automatically when the
+  // person later signs up (they can settle their share via the share link).
+  await query(`
+    CREATE TABLE IF NOT EXISTS split_email_invites (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      split_id UUID NOT NULL REFERENCES splits(id) ON DELETE CASCADE,
+      email TEXT NOT NULL,
+      invited_by UUID,
+      status VARCHAR(20) NOT NULL DEFAULT 'pending',  -- pending | joined | expired
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE (split_id, email)
+    )
+  `);
+  await query(`CREATE INDEX IF NOT EXISTS idx_split_email_invites_split ON split_email_invites(split_id)`);
+
+  // ---------------------------------------------------------------------
+  // GROUP POTS — shared money pots (events, gifts, launches). Anyone with
+  // the link/context can contribute from their wallet; the creator closes
+  // the pot and the balance pays out to their wallet.
+  // ---------------------------------------------------------------------
+  await query(`
+    CREATE TABLE IF NOT EXISTS pots (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      creator_id UUID NOT NULL,
+      title VARCHAR(140) NOT NULL,
+      purpose TEXT,
+      currency VARCHAR(3) NOT NULL DEFAULT 'NGN',
+      target_amount DECIMAL(15,2),
+      balance DECIMAL(15,2) NOT NULL DEFAULT 0,
+      status VARCHAR(20) NOT NULL DEFAULT 'open',     -- open | closed
+      context VARCHAR(20),                            -- direct | group | page
+      context_id UUID,
+      share_token VARCHAR(64) UNIQUE,
+      deadline DATE,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      closed_at TIMESTAMP
+    )
+  `);
+  await query(`CREATE INDEX IF NOT EXISTS idx_pots_creator ON pots(creator_id, created_at DESC)`);
+  await query(`CREATE INDEX IF NOT EXISTS idx_pots_context ON pots(context, context_id)`);
+  await query(`
+    CREATE TABLE IF NOT EXISTS pot_contributions (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      pot_id UUID NOT NULL REFERENCES pots(id) ON DELETE CASCADE,
+      user_id UUID NOT NULL,
+      amount DECIMAL(15,2) NOT NULL,
+      currency VARCHAR(3) NOT NULL DEFAULT 'NGN',
+      note VARCHAR(255),
+      reference VARCHAR(255) UNIQUE,
+      balance_after DECIMAL(15,2),
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  await query(`CREATE INDEX IF NOT EXISTS idx_pot_contributions_pot ON pot_contributions(pot_id, created_at DESC)`);
+
+  // Invited contributors for group pots — mirrors the splits invite model:
+  // picked users become pot_invitees rows (notified in-app), and unknown
+  // emails are recorded as pending email invites (mailed). Anyone with the
+  // share link can still contribute — invitees are the people the creator
+  // EXPLICITLY asked to chip in. A user who contributes flips to 'accepted'.
+  await query(`
+    CREATE TABLE IF NOT EXISTS pot_invitees (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      pot_id UUID NOT NULL REFERENCES pots(id) ON DELETE CASCADE,
+      user_id UUID,
+      email TEXT,
+      invited_by UUID,
+      status VARCHAR(20) NOT NULL DEFAULT 'pending',  -- pending | accepted | declined
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE (pot_id, user_id),
+      UNIQUE (pot_id, email)
+    )
+  `);
+  await query(`CREATE INDEX IF NOT EXISTS idx_pot_invitees_pot ON pot_invitees(pot_id, created_at)`);
+  await query(`CREATE INDEX IF NOT EXISTS idx_pot_invitees_user ON pot_invitees(user_id, status)`);
+
+  // ---------------------------------------------------------------------
+  // GOAL CHEERS — friends cheer a goal vault (shareable goal pages).
+  // ---------------------------------------------------------------------
+  await query(`
+    CREATE TABLE IF NOT EXISTS goal_cheers (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      vault_id UUID NOT NULL REFERENCES savings_vaults(id) ON DELETE CASCADE,
+      user_id UUID NOT NULL,
+      message VARCHAR(140),
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE (vault_id, user_id)
+    )
+  `);
+  await query(`CREATE INDEX IF NOT EXISTS idx_goal_cheers_vault ON goal_cheers(vault_id, created_at DESC)`);
+
+  // ---------------------------------------------------------------------
+  // LIVE SHOPPING — hosts pin marketplace products to a livestream;
+  // viewers buy without leaving the stream; hosts earn a commission.
+  // Purchases reuse market_orders with live attribution.
+  // ---------------------------------------------------------------------
+  await query(`
+    CREATE TABLE IF NOT EXISTS live_shop_items (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      session_id UUID NOT NULL,                       -- live_sessions.id
+      host_id UUID NOT NULL,
+      listing_id UUID NOT NULL,                       -- market_listings.id
+      price_snapshot DECIMAL(12,2) NOT NULL,
+      currency VARCHAR(3) NOT NULL DEFAULT 'NGN',
+      pinned BOOLEAN NOT NULL DEFAULT TRUE,
+      pinned_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      sold_count INTEGER NOT NULL DEFAULT 0,
+      revenue DECIMAL(12,2) NOT NULL DEFAULT 0,
+      commission DECIMAL(12,2) NOT NULL DEFAULT 0,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE (session_id, listing_id)
+    )
+  `);
+  await query(`CREATE INDEX IF NOT EXISTS idx_live_shop_items_session ON live_shop_items(session_id, pinned)`);
+  await query(`ALTER TABLE market_orders ADD COLUMN IF NOT EXISTS live_session_id UUID`);
+  await query(`CREATE INDEX IF NOT EXISTS idx_market_orders_live ON market_orders(live_session_id)`);
+
+  // ---------------------------------------------------------------------
+  // SAVINGS CIRCLES — rotating group savings (ajo / esusu). A fixed
+  // membership (2–15) rotates a pot: every cycle each active member
+  // auto-pays their slot from their NGN wallet, one member (by rotation
+  // order) takes the full pot. A payment calendar is generated at start
+  // (one round per member). Missed payments get a grace window, then are
+  // marked failed and dent the member's trust score. Skips are explicit.
+  // ---------------------------------------------------------------------
+  await query(`
+    CREATE TABLE IF NOT EXISTS savings_circles (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      creator_id UUID NOT NULL,
+      name VARCHAR(100) NOT NULL,
+      description VARCHAR(500),
+      contribution_amount DECIMAL(15,2) NOT NULL CHECK (contribution_amount > 0),
+      currency VARCHAR(3) NOT NULL DEFAULT 'NGN',
+      frequency VARCHAR(20) NOT NULL DEFAULT 'weekly',   -- weekly | biweekly | monthly
+      max_members INTEGER NOT NULL DEFAULT 10,
+      grace_hours INTEGER NOT NULL DEFAULT 48,
+      status VARCHAR(20) NOT NULL DEFAULT 'forming',     -- forming | active | completed | cancelled
+      current_round INTEGER NOT NULL DEFAULT 0,
+      next_due_at TIMESTAMP,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      started_at TIMESTAMP,
+      completed_at TIMESTAMP
+    )
+  `);
+  await query(`CREATE INDEX IF NOT EXISTS idx_savings_circles_creator ON savings_circles(creator_id, created_at DESC)`);
+  await query(`CREATE INDEX IF NOT EXISTS idx_savings_circles_status ON savings_circles(status, next_due_at)`);
+  await query(`
+    CREATE TABLE IF NOT EXISTS savings_circle_members (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      circle_id UUID NOT NULL REFERENCES savings_circles(id) ON DELETE CASCADE,
+      user_id UUID NOT NULL,
+      role VARCHAR(20) NOT NULL DEFAULT 'member',        -- admin | member
+      position INTEGER,                                  -- payout order 1..N (set at start)
+      status VARCHAR(20) NOT NULL DEFAULT 'invited',     -- invited | active | left | removed
+      trust_score INTEGER NOT NULL DEFAULT 100,
+      streak INTEGER NOT NULL DEFAULT 0,                 -- consecutive on-time rounds
+      paid_total DECIMAL(15,2) NOT NULL DEFAULT 0,
+      received_total DECIMAL(15,2) NOT NULL DEFAULT 0,
+      joined_at TIMESTAMP,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE (circle_id, user_id)
+    )
+  `);
+  await query(`CREATE INDEX IF NOT EXISTS idx_savings_circle_members_user ON savings_circle_members(user_id, status)`);
+  await query(`CREATE INDEX IF NOT EXISTS idx_savings_circle_members_circle ON savings_circle_members(circle_id, status)`);
+  // CIRCLES INVITE 500 FIX (2026-11-11): the invite upsert (and charge/leave
+  // flows) write `updated_at` on savings_circle_members, but the CREATE TABLE
+  // above never had that column — every POST /circles/:id/invite died with
+  // SQLSTATE 42703 at plan time ("column does not exist"), surfacing to the
+  // apps as "Could not send invites". Heal the table in place.
+  await query(`ALTER TABLE savings_circle_members ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP`);
+  await query(`
+    CREATE TABLE IF NOT EXISTS savings_circle_rounds (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      circle_id UUID NOT NULL REFERENCES savings_circles(id) ON DELETE CASCADE,
+      round_number INTEGER NOT NULL,
+      recipient_id UUID NOT NULL,
+      due_at TIMESTAMP NOT NULL,
+      status VARCHAR(20) NOT NULL DEFAULT 'upcoming',    -- upcoming | collecting | paid_out | cancelled
+      collected_amount DECIMAL(15,2) NOT NULL DEFAULT 0,
+      paid_out_at TIMESTAMP,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE (circle_id, round_number)
+    )
+  `);
+  await query(`CREATE INDEX IF NOT EXISTS idx_savings_circle_rounds_due ON savings_circle_rounds(status, due_at)`);
+  await query(`
+    CREATE TABLE IF NOT EXISTS savings_circle_payments (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      circle_id UUID NOT NULL REFERENCES savings_circles(id) ON DELETE CASCADE,
+      round_id UUID NOT NULL REFERENCES savings_circle_rounds(id) ON DELETE CASCADE,
+      payer_id UUID NOT NULL,
+      amount DECIMAL(15,2) NOT NULL,
+      status VARCHAR(20) NOT NULL DEFAULT 'pending',     -- pending | paid | failed | skipped
+      timing VARCHAR(10),                                -- early | on_time | late
+      wallet_reference VARCHAR(255) UNIQUE,              -- idempotent ledger reference
+      paid_at TIMESTAMP,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE (round_id, payer_id)
+    )
+  `);
+  await query(`CREATE INDEX IF NOT EXISTS idx_savings_circle_payments_payer ON savings_circle_payments(payer_id, status)`);
+  await query(`CREATE INDEX IF NOT EXISTS idx_savings_circle_payments_round ON savings_circle_payments(round_id, status)`);
+
+  // Invite codes + EMAIL invites — the clients share the circle via a short
+  // code (join-by-code) and admins can invite not-yet-registered friends by
+  // email; those hold a PENDING invite row until the person signs up.
+  await query(`ALTER TABLE savings_circles ADD COLUMN IF NOT EXISTS invite_code VARCHAR(20)`);
+  await query(`CREATE UNIQUE INDEX IF NOT EXISTS uq_savings_circles_invite_code ON savings_circles(invite_code) WHERE invite_code IS NOT NULL`);
+  // Backfill codes for circles created before the column existed (forming
+  // circles only — active/completed ones never shared a code).
+  await query(`
+    UPDATE savings_circles
+       SET invite_code = UPPER(SUBSTRING(MD5(random()::text || id::text), 1, 10))
+     WHERE invite_code IS NULL AND status = 'forming'
+  `);
+  await query(`
+    CREATE TABLE IF NOT EXISTS savings_circle_invites (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      circle_id UUID NOT NULL REFERENCES savings_circles(id) ON DELETE CASCADE,
+      email VARCHAR(255) NOT NULL,
+      invited_by UUID NOT NULL,
+      status VARCHAR(20) NOT NULL DEFAULT 'pending',     -- pending | accepted
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE (circle_id, email)
+    )
+  `);
+  await query(`CREATE INDEX IF NOT EXISTS idx_savings_circle_invites_email ON savings_circle_invites(LOWER(email))`);
+
+  // ---------------------------------------------------------------------
+  // SPENDING INSIGHTS & BUDGETS — auto-categorized spend analytics over the
+  // transactions the user already generates (bills/airtime/data, transfers,
+  // marketplace, gift cards, splits, pots, circles...). Budgets are monthly
+  // envelopes per category; spent is computed live from the ledger.
+  // ---------------------------------------------------------------------
+  await query(`
+    CREATE TABLE IF NOT EXISTS budget_envelopes (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id UUID NOT NULL,
+      category VARCHAR(40) NOT NULL,                     -- matches the insights taxonomy
+      monthly_limit DECIMAL(15,2) NOT NULL CHECK (monthly_limit >= 0),
+      active BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE (user_id, category)
+    )
+  `);
+  await query(`CREATE INDEX IF NOT EXISTS idx_budget_envelopes_user ON budget_envelopes(user_id, active)`);
+
+  // ---------------------------------------------------------------------
+  // SPLIT/POT WALLETS + MULTI-APPROVAL WITHDRAWALS
+  //
+  // Every bill split and group pot owns its OWN NGN wallet: payments to a
+  // split/pot land in THAT split/pot's wallet (NOT the creator's account).
+  // The balance itself lives in the shared `wallets` table as a row with
+  // user_id = NULL / business_id = NULL (NULLs never conflict in the unique
+  // keys, and the single-transfer pipeline debits `wallets` by id, so a
+  // withdrawal from a split/pot rides the EXACT proven transfer rails).
+  // split_pot_wallets maps owner → wallet row; split_pot_wallet_ledger is
+  // the feature-level money trail (contributions, withdrawal debits,
+  // refunds); withdrawal_requests carries the multi-approval flow.
+  // ---------------------------------------------------------------------
+  // Approvers + due date are settable at create AND edit on both owners.
+  await query(`ALTER TABLE splits ADD COLUMN IF NOT EXISTS withdrawal_approvers JSONB NOT NULL DEFAULT '[]'::jsonb`);
+  await query(`ALTER TABLE splits ADD COLUMN IF NOT EXISTS withdrawal_due_at TIMESTAMP`);
+  await query(`ALTER TABLE pots ADD COLUMN IF NOT EXISTS withdrawal_approvers JSONB NOT NULL DEFAULT '[]'::jsonb`);
+  await query(`ALTER TABLE pots ADD COLUMN IF NOT EXISTS withdrawal_due_at TIMESTAMP`);
+
+  await query(`
+    CREATE TABLE IF NOT EXISTS split_pot_wallets (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      owner_type VARCHAR(10) NOT NULL,                -- split | pot
+      owner_id UUID NOT NULL,
+      wallet_id UUID NOT NULL UNIQUE,                 -- the wallets row holding the balance
+      currency VARCHAR(3) NOT NULL DEFAULT 'NGN',
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE (owner_type, owner_id)
+    )
+  `);
+  await query(`CREATE INDEX IF NOT EXISTS idx_split_pot_wallets_owner ON split_pot_wallets(owner_type, owner_id)`);
+
+  await query(`
+    CREATE TABLE IF NOT EXISTS split_pot_wallet_ledger (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      wallet_id UUID NOT NULL,
+      owner_type VARCHAR(10) NOT NULL,                -- split | pot
+      owner_id UUID NOT NULL,
+      direction VARCHAR(6) NOT NULL,                  -- credit | debit
+      amount DECIMAL(15,2) NOT NULL,
+      currency VARCHAR(3) NOT NULL DEFAULT 'NGN',
+      reason VARCHAR(40) NOT NULL,                    -- contribution | withdrawal | withdrawal_refund | pot_close
+      reference VARCHAR(255) NOT NULL UNIQUE,         -- idempotency key (one row per money movement)
+      balance_after DECIMAL(15,2),
+      metadata JSONB,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  await query(`CREATE INDEX IF NOT EXISTS idx_sp_wallet_ledger_wallet ON split_pot_wallet_ledger(wallet_id, created_at DESC)`);
+  await query(`CREATE INDEX IF NOT EXISTS idx_sp_wallet_ledger_owner ON split_pot_wallet_ledger(owner_type, owner_id, created_at DESC)`);
+
+  await query(`
+    CREATE TABLE IF NOT EXISTS withdrawal_requests (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      owner_type VARCHAR(10) NOT NULL,                -- split | pot
+      owner_id UUID NOT NULL,
+      wallet_id UUID NOT NULL,                        -- split/pot wallet the money leaves from
+      requested_by UUID NOT NULL,                     -- creator (organizer)
+      amount DECIMAL(15,2) NOT NULL,
+      currency VARCHAR(3) NOT NULL DEFAULT 'NGN',
+      note VARCHAR(255),
+      bank_code VARCHAR(20),                          -- exactly what the single transfer needs
+      bank_name VARCHAR(100),
+      account_number VARCHAR(20),
+      account_name VARCHAR(100),
+      recipient_code VARCHAR(100),                    -- pre-created provider recipient (optional)
+      status VARCHAR(20) NOT NULL DEFAULT 'pending',  -- pending | approved | declined | executing | completed | failed
+      approvals JSONB NOT NULL DEFAULT '[]'::jsonb,   -- [{approverId, decision, reason, at}]
+      approvers JSONB NOT NULL DEFAULT '[]'::jsonb,   -- snapshot of approver user ids at request time
+      failure_reason TEXT,
+      transfer_reference VARCHAR(255) UNIQUE,         -- transfer_queue.reference once executing
+      transfer_queue_id UUID,
+      completed_at TIMESTAMP,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  await query(`CREATE INDEX IF NOT EXISTS idx_withdrawal_requests_owner ON withdrawal_requests(owner_type, owner_id, created_at DESC)`);
+  await query(`CREATE INDEX IF NOT EXISTS idx_withdrawal_requests_status ON withdrawal_requests(status, updated_at DESC)`);
+
+  console.log("[Migrations] Personal (identity + bills + savings + social + live + marketplace + boosts + commerce + donations + groups/pages + stories + sounds + tags + circles + insights) schema applied");
 }

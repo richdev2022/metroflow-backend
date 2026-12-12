@@ -36,11 +36,20 @@ let sentryInitialized = !!process.env.SENTRY_DSN;
   import { sogoWebhookHandler } from "./routes/personal-webhooks";
   import savingsPersonalRouter from "./features/personal/savings";
   import personalDonationsRouter from "./features/personal/routes/donations";
+  import personalRoundupRouter from "./features/personal/routes/roundup";
+  import personalSplitsRouter from "./features/personal/routes/splits";
+  import personalPotsRouter from "./features/personal/routes/pots";
+  import personalWithdrawalsRouter from "./features/personal/routes/withdrawals";
+  import personalCirclesRouter from "./features/personal/routes/circles";
+  import personalInsightsRouter from "./features/personal/routes/insights";
+  import personalLiveShopRouter from "./features/personal/routes/live-shop";
   import { prestmitWebhookHandler, bitnobWebhookHandler, stablecoinWebhookHandler } from "./routes/personal-webhooks";
   import stablecoinRouter from "./features/personal/stablecoin";
   import adminPersonalRouter from "./routes/admin_personal";
   import adminPrestmitRouter from "./routes/admin_prestmit";
   import adminProvidersRouter from "./routes/admin_providers";
+  import adminGiftcardRoutingRouter from "./routes/admin_giftcard_routing";
+  import adminLiquidityRouter from "./routes/admin_liquidity";
   import adminVirtualcardsRouter from "./routes/admin_virtualcards";
   import personalProductsAdminRouter from "./features/personal/admin";
 import {
@@ -52,6 +61,7 @@ import {
   verifyResetOTP,
   resetPassword,
   googleAuth,
+  appleAuth,
   setPassword,
   changePassword,
   getMe,
@@ -126,10 +136,10 @@ import taskStatusesRouter from "./routes/task-statuses";
 import { getMeetings, createMeeting, updateMeeting, deleteMeeting, getMeetingByCode, getMeetingById, addMeetingParticipants, joinMeeting, leaveMeeting, validateMeetingAccess, guestValidateMeeting, generateMeetingInvite, guestJoinMeeting, getMeetingTranscript, getMeetingNotes, generateMeetingNotesEndpoint, getMeetingReport } from "./routes/meetings";
 import { getConversations, getConversationMessages, createConversation, sendMessage, markConversationAsRead, deleteConversation, uploadChatMedia, searchChatGifs, editMessage, deleteMessage, getParticipants, leaveConversation, updateParticipantRole, removeParticipant, aiTranslateMessage, aiSmartReplies, aiSummarizeConversation, lookupChatContact, inviteChatContact, getChatGuestContacts, deleteChatGuestContact, addChatParticipants, getChatInvite, rotateChatInvite, joinChatByInvite } from "./routes/chat";
 import { blockUser, unblockUser, listBlocked } from "./routes/blocks";
-import { getAiStatus, postAiChat, getAiHistory, deleteAiHistory, getAiVideoJob, getAiUsage, postAiAttachment, aiAttachmentUpload, requireMetricAiAccess } from "./routes/ai";
+import { getAiStatus, postAiChat, postAiChatStream, getAiHistory, deleteAiHistory, getAiVideoJob, getAiUsage, postAiAttachment, aiAttachmentUpload, requireMetricAiAccess } from "./routes/ai";
 import { getCalls, createCall, updateCall, joinCall, leaveCall, getCallByCode, getCallDetail, getCallTranscript, deleteCall, addCallParticipants, generateCallInvite, validateCallAccess, guestJoinCall, guestValidateCall, pushAckCall, rejectCallRest, reapStaleCalls } from "./routes/calls";
 import { getRecordings, createRecording, updateRecording, deleteRecording, uploadRecording, getRecordingById } from "./routes/recordings";
-import { getNotifications, markNotificationAsRead, markAllNotificationsAsRead, takeNotificationAction, registerDevice, unregisterDevice } from "./routes/notifications";
+import { getNotifications, getUnreadCount, markNotificationAsRead, markAllNotificationsAsRead, takeNotificationAction, registerDevice, unregisterDevice } from "./routes/notifications";
 import { subscribePush, unsubscribePush, getVapidPublicKeyEndpoint } from "./routes/push";
 import { isPushConfigured, pushDeliveryMode } from "./services/push";
 import { isWebPushConfigured } from "./services/webPush";
@@ -431,6 +441,27 @@ export async function createServer() {
       } catch (error: any) {
         logger.error("Sogo giftcard sync cron error:", error?.message);
       }
+      // Prestmit gift card reconciliation: the webhook alone cannot be trusted
+      // to settle every trade — poll live status for pending sells/buys and
+      // complete/refund them exactly like the webhook would.
+      try {
+        const { processPrestmitGiftcardSync } = await import("./features/personal/routes/giftcards");
+        await processPrestmitGiftcardSync();
+      } catch (error: any) {
+        logger.error("Prestmit giftcard sync cron error:", error?.message);
+      }
+      // Provider health probes (every 15 min ≈ every 3rd tick): feed the
+      // routing engine's failover decisions with fresh up/down state.
+      try {
+        if (!globalThis.__gcHealthProbeTick) globalThis.__gcHealthProbeTick = 0;
+        globalThis.__gcHealthProbeTick = (globalThis.__gcHealthProbeTick + 1) % 3;
+        if (globalThis.__gcHealthProbeTick === 1) {
+          const { probeAllProviders } = await import("./features/personal/giftcard-routing");
+          probeAllProviders().catch((e: any) => logger.warn("giftcard health probe failed:", e?.message));
+        }
+      } catch (error: any) {
+        logger.warn("giftcard health probe cron error:", error?.message);
+      }
       // Sogo crypto deposit reconciliation: a missed webhook can no longer
       // strand a funded deposit in 'processing' — the poller ASKS the provider
       // (by reference / on-chain tx hash), settles completions, and expires
@@ -443,6 +474,27 @@ export async function createServer() {
         }
       } catch (error: any) {
         logger.error("Crypto deposit poller error:", error?.message);
+      }
+    });
+
+    // Provider Liquidity watch — every 15 minutes, forecast each provider
+    // wallet's runway from live balances + transaction velocity and alert the
+    // reconciliation officers (console bell + toasts + email + optional FCM)
+    // BEFORE a dry float starts failing live transactions. Idempotent within
+    // the configured alert cooldown; a dry-run when alerting is disabled.
+    cron.schedule("*/15 * * * *", async () => {
+      if (!isDbReady) return;
+      try {
+        const { runLiquidityAlertCheck } = await import("./services/liquidity");
+        const result = await runLiquidityAlertCheck({ reason: "cron" });
+        if (result.actions.length > 0) {
+          logger.warn(
+            `[Liquidity] ${result.actions.length} provider wallet(s) need pre-funding — ` +
+              `${result.notifications_created} alert(s) raised, ${result.emails_sent} email(s), ${result.pushes_sent} push(es)`,
+          );
+        }
+      } catch (error) {
+        logger.error("Liquidity cron error:", error);
       }
     });
   }
@@ -559,7 +611,6 @@ export async function createServer() {
       if (!key || key.includes("..") || key.includes("\\") || !r2Storage.isAvailable()) {
         return res.status(404).send("Not found");
       }
-      const buffer = await r2Storage.getFile(key);
       const ext = path.extname(key).toLowerCase();
       const contentType =
         ext === ".png" ? "image/png" :
@@ -577,6 +628,23 @@ export async function createServer() {
         "application/octet-stream";
       res.setHeader("Content-Type", contentType);
       res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+      res.setHeader("Accept-Ranges", "bytes");
+      // RANGE STREAMING — video players open "bytes=N-" requests to seek and
+      // to start playback mid-file. Answering 200 with the WHOLE object (the
+      // previous behavior) forced full-file downloads through Node RAM on
+      // every view — the playback "buffering" users reported. Serve bounded
+      // 206 windows instead; suffix/malformed ranges keep the legacy 200 path.
+      const rangeHeader = req.headers.range;
+      if (rangeHeader && /^bytes=\d+-\d*$/.test(String(rangeHeader).trim())) {
+        const ranged = await r2Storage.getFileRange(key, String(rangeHeader));
+        if (ranged) {
+          res.setHeader("Content-Range", `bytes ${ranged.start}-${ranged.end}/${ranged.total}`);
+          res.setHeader("Content-Length", String(ranged.buffer.length));
+          return res.status(206).send(ranged.buffer);
+        }
+        return res.status(416).setHeader("Content-Range", "bytes */*").send("Range not satisfiable");
+      }
+      const buffer = await r2Storage.getFile(key);
       return res.send(buffer);
     } catch (err) {
       return res.status(404).send("Not found");
@@ -934,6 +1002,7 @@ export async function createServer() {
   mainRouter.post("/auth/verify-reset-otp", verifyResetOTP);
   mainRouter.post("/auth/reset-password", resetPassword);
   mainRouter.post("/auth/google", googleAuth);
+  mainRouter.post("/auth/apple", appleAuth);
   mainRouter.post("/auth/set-password", authenticateToken, setPassword);
   mainRouter.post("/auth/change-password", authenticateToken, changePassword);
   mainRouter.get("/auth/me", authenticateToken, getMe);
@@ -1044,9 +1113,15 @@ export async function createServer() {
   // ops router (boosts, moderation, ledgers, boost pricing) coexists below
   // with distinct subpaths.
   mainRouter.use("/admin/personal/prestmit", adminPrestmitRouter);
+  // Gift card provider routing desk — per-direction (buy/sell) auto/manual
+  // switching, per-product provider pins, health probes, full product lists.
+  mainRouter.use("/admin/personal/giftcards", adminGiftcardRoutingRouter);
   // "Provider's Balance" treasury desk — provider wallets, history, low-
   // balance thresholds and the per-app "Coming soon" feature toggles.
   mainRouter.use("/admin/personal/providers", adminProvidersRouter);
+  // Provider Liquidity desk — pre-funding forecasts (burn rate, days of cover,
+  // suggested top-up per provider wallet) + reconciliation-officer alerting.
+  mainRouter.use("/admin/personal/liquidity", adminLiquidityRouter);
   // Virtual Card Management — all cards, KYC queue, fee knobs + rate override.
   mainRouter.use("/admin/personal/virtualcards", adminVirtualcardsRouter);
   mainRouter.use("/admin/personal", personalProductsAdminRouter);
@@ -1190,6 +1265,8 @@ export async function createServer() {
   // MetricAi — GLM-powered in-app assistant (plan-gated)
   mainRouter.get("/ai/status", authenticateToken, checkSubscriptionStatus, requireMetricAiAccess, getAiStatus);
   mainRouter.post("/ai/chat", authenticateToken, checkSubscriptionStatus, requireMetricAiAccess, postAiChat);
+  // SSE streaming variant — same gating, tokens stream as they are generated.
+  mainRouter.post("/ai/chat/stream", authenticateToken, checkSubscriptionStatus, requireMetricAiAccess, postAiChatStream);
   mainRouter.get("/ai/history", authenticateToken, checkSubscriptionStatus, requireMetricAiAccess, getAiHistory);
   mainRouter.delete("/ai/history", authenticateToken, checkSubscriptionStatus, requireMetricAiAccess, deleteAiHistory);
   mainRouter.get("/ai/video/:jobId", authenticateToken, checkSubscriptionStatus, requireMetricAiAccess, getAiVideoJob);
@@ -1279,6 +1356,23 @@ export async function createServer() {
   // bridge, simulator) with the provider-routing layer in front.
   mainRouter.use("/bills", billsUnifiedRouter);
   mainRouter.use("/savings", savingsPersonalRouter);
+  // Round-Up Auto-Save — spare-change saving into goal vaults.
+  mainRouter.use("/roundup", personalRoundupRouter);
+  // Split Bills + Group Pots — shared expenses & money pots. Every split/pot
+  // owns its OWN NGN wallet; withdrawals go through multi-approval requests.
+  mainRouter.use("/splits", personalSplitsRouter);
+  mainRouter.use("/pots", personalPotsRouter);
+  // Shared approver surface for split/pot withdrawals (approve/decline/inbox).
+  mainRouter.use("/withdrawals", personalWithdrawalsRouter);
+  // Savings Circles — community rotating savings (ajo / esusu) with a
+  // transparent payment calendar, grace + skip logic and trust scores.
+  mainRouter.use("/circles", personalCirclesRouter);
+  // Smart Spending Insights & Budgets — auto-categorised analytics over the
+  // personal ledger + monthly budget envelopes.
+  mainRouter.use("/insights", personalInsightsRouter);
+  // Live Shopping — in-stream product rail + wallet checkout (same /live
+  // mount as personalLiveRouter; subpaths /:id/shop/* don't collide).
+  mainRouter.use("/live", personalLiveShopRouter);
   // Fundraising donations: create campaigns, contribute from NGN wallet,
   // donor lists, creator redemption to NGN wallet (admin manages economics).
   mainRouter.use("/donations", personalDonationsRouter);
@@ -1302,6 +1396,8 @@ export async function createServer() {
 
   // Notifications API routes
   mainRouter.get("/notifications", authenticateToken, checkSubscriptionStatus, getNotifications);
+  // Lightweight badge count for app-icon/favicon badges (single COUNT, no rows).
+  mainRouter.get("/notifications/unread-count", authenticateToken, getUnreadCount);
   mainRouter.patch("/notifications/:id/read", authenticateToken, checkSubscriptionStatus, markNotificationAsRead);
   mainRouter.patch("/notifications/read-all", authenticateToken, checkSubscriptionStatus, markAllNotificationsAsRead);
   mainRouter.post("/notifications/:id/action", authenticateToken, checkSubscriptionStatus, takeNotificationAction);
@@ -1333,6 +1429,7 @@ export async function createServer() {
       })
       .catch((err) => console.error("[cleanup] expired notifications:", err?.message || err));
   }, 60 * 60 * 1000).unref();
+
 
   // Redirect /wallet/verify to /api/wallet/verify (for backward compatibility with old callback URLs)
   app.get("/wallet/verify", (req, res) => {

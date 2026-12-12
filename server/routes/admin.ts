@@ -16,6 +16,7 @@ import {
 } from "./disputes";
 import { getSetting, setSetting, getIntlTransferConfig, getIntlPayoutLimits, getIntlPayoutSourceCurrency, DEFAULT_PAYOUT_LIMITS } from "../services/app-config";
 import { sendPushToAll } from "../services/push";
+import { sendWebPushToUsers } from "../services/webPush";
 import adminDisputesRouter from "./admin_disputes";
 import adminFraudRouter from "./admin_fraud";
 import personalAdminRouter from "../features/personal/admin";
@@ -434,8 +435,27 @@ protectedRouter.get("/dashboard/stats", requirePermission('view_dashboard'), asy
   try {
     const businessesCount = await query(`SELECT COUNT(*) FROM businesses`);
     const usersCount = await query(`SELECT COUNT(*) FROM users`);
-    const activeBusinesses = await query(`SELECT COUNT(*) FROM businesses WHERE subscription_status = 'active'`);
-    
+
+    // ACTIVE SUBSCRIPTIONS — OWNER DEFINITION (fixed 2026-11): a subscriber is
+    // a USER (business owner) who has ACTIVATED A PLAN. The old query counted
+    // every business with subscription_status='active', but that column
+    // DEFAULTS to 'active' (db.ts), so brand-new accounts that never picked a
+    // plan inflated the metric. The real activation contract is:
+    //   plan_id IS NOT NULL              -> a plan was actually chosen/set
+    //   subscription_status = 'active'   -> not cancelled / past_due / inactive
+    //   trial_ends_at IS NULL OR past    -> an in-flight unpaid trial is NOT an
+    //                                       activation (activation NULLs it)
+    // Counted as DISTINCT owners (COALESCE falls back to the business id for
+    // legacy rows whose owner was deleted) so one owner running two subscribed
+    // accounts still counts the paid subscriptions they activated.
+    const activeSubscribers = await query(`
+      SELECT COUNT(DISTINCT COALESCE(b.owner_id::text, b.id)) AS count
+      FROM businesses b
+      WHERE b.plan_id IS NOT NULL
+        AND b.subscription_status = 'active'
+        AND (b.trial_ends_at IS NULL OR b.trial_ends_at <= NOW())
+    `);
+
     // Real revenue: ONLY platform earnings — the wallet_id-NULL fee/subscription
     // credit rows written by creditRevenueWallet()/subscription settlement (the
     // same aggregation the /revenue endpoint uses). Previously this summed
@@ -455,7 +475,9 @@ protectedRouter.get("/dashboard/stats", requirePermission('view_dashboard'), asy
       stats: {
         totalBusinesses: parseInt(businessesCount.rows[0].count),
         totalUsers: parseInt(usersCount.rows[0].count),
-        activeBusinesses: parseInt(activeBusinesses.rows[0].count),
+        // "activeBusinesses" kept as the response key for backward compat with
+        // the dashboard card — the VALUE now means activated-plan subscribers.
+        activeBusinesses: parseInt(activeSubscribers.rows[0].count),
         totalRevenue: parseInt(revenue.rows[0].sum || '0')
       }
     });
@@ -539,6 +561,439 @@ protectedRouter.get("/dashboard/charts", requirePermission('view_dashboard'), as
   }
 });
 
+// ---------------------------------------------------------------------------
+// GET /admin/overview — ONE aggregate cross-product analytics endpoint for the
+// admin Dashboard (KPI row + product grid). Neighboring deep-dive endpoints
+// (/transfers, /bills, /crypto/..., /dashboard/stats, ...) stay untouched.
+//
+// Contract:
+//  - Gated exactly like the neighboring dashboard routes (view_dashboard).
+//  - Every section is computed by a small isolated query; ALL sections run in
+//    ONE Promise.allSettled so a missing table / bad row on one product can
+//    never fail the whole payload (fail-open per section — the section comes
+//    back { available: false, error } and the UI renders "—").
+//  - Raw parameterized SQL, COUNT(...)/SUM(...) with WHERE created_at >
+//    NOW() - INTERVAL — never SELECT *.
+//
+// ACTIVE-SUBSCRIPTION DEFINITION (owner-fixed): a subscriber is a user who
+// ACTIVATED A PLAN — businesses (the subscription holder) with
+// plan_id IS NOT NULL AND subscription_status='active', excluding in-flight
+// unpaid trials (trial_ends_at in the future — activation NULLs it). Counted
+// as DISTINCT owners (COALESCE falls back to the business id for legacy rows
+// without an owner). Same definition as /admin/dashboard/stats.
+// ---------------------------------------------------------------------------
+protectedRouter.get("/overview", requirePermission('view_dashboard'), async (req: AuthenticatedAdminRequest, res) => {
+  // pg returns COUNT/SUM(NUMERIC) as strings — coerce once here.
+  const num = (v: unknown): number => {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : 0;
+  };
+
+  const usersSection = async () => {
+    // users: email_verified / last_login / created_at all exist on the base
+    // table (db.ts ensureBaseSchemaTables + ALTERs). "active7d" = seen in the
+    // last 7 days via users.last_login (the session/last-seen field).
+    const r = await query(`
+      SELECT
+        COUNT(*)::int AS total,
+        COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '7 days')::int AS new_7d,
+        COUNT(*) FILTER (WHERE last_login > NOW() - INTERVAL '7 days')::int AS active_7d,
+        COUNT(*) FILTER (WHERE email_verified = TRUE)::int AS verified,
+        COUNT(*) FILTER (WHERE email_verified IS DISTINCT FROM TRUE)::int AS unverified
+      FROM users
+    `);
+    const row = r.rows[0];
+    return {
+      available: true,
+      total: num(row.total),
+      new7d: num(row.new_7d),
+      active7d: num(row.active_7d),
+      verified: num(row.verified),
+      unverified: num(row.unverified),
+    };
+  };
+
+  const kycSection = async () => {
+    // users.kyc_status values in the wild: 'none' | 'pending' | 'pending_otp' |
+    // 'pending_review' | 'verified' | 'rejected' (db.ts + routes/kyc.ts).
+    const r = await query(`
+      SELECT
+        COUNT(*) FILTER (WHERE kyc_status IN ('pending', 'pending_otp', 'pending_review'))::int AS pending,
+        COUNT(*) FILTER (WHERE kyc_status = 'verified')::int AS approved,
+        COUNT(*) FILTER (WHERE kyc_status = 'rejected')::int AS rejected
+      FROM users
+    `);
+    // Business KYC upgrade submissions (business_kyc_submissions.status:
+    // pending -> approved | rejected, routes/admin.ts business-kyc section).
+    let businessSubmissions = { pending: 0, approved: 0, rejected: 0 };
+    try {
+      const b = await query(`
+        SELECT
+          COUNT(*) FILTER (WHERE status = 'pending')::int AS pending,
+          COUNT(*) FILTER (WHERE status = 'approved')::int AS approved,
+          COUNT(*) FILTER (WHERE status = 'rejected')::int AS rejected
+        FROM business_kyc_submissions
+      `);
+      businessSubmissions = {
+        pending: num(b.rows[0].pending),
+        approved: num(b.rows[0].approved),
+        rejected: num(b.rows[0].rejected),
+      };
+    } catch { /* business KYC table may not exist on old installs */ }
+    const row = r.rows[0];
+    return {
+      available: true,
+      pending: num(row.pending),
+      approved: num(row.approved),
+      rejected: num(row.rejected),
+      businessSubmissions,
+    };
+  };
+
+  const subscriptionsSection = async () => {
+    const active = await query(`
+      SELECT COUNT(DISTINCT COALESCE(b.owner_id::text, b.id))::int AS count
+      FROM businesses b
+      WHERE b.plan_id IS NOT NULL
+        AND b.subscription_status = 'active'
+        AND (b.trial_ends_at IS NULL OR b.trial_ends_at <= NOW())
+    `);
+    // Revenue THIS MONTH — platform earnings only (wallet_id-NULL fee /
+    // subscription / referral_bonus credit rows), grouped by currency.
+    const revenue = await query(`
+      SELECT currency, COALESCE(SUM(amount), 0) AS amount
+      FROM transactions
+      WHERE status = 'success'
+        AND transaction_type IN ('fee', 'subscription', 'referral_bonus')
+        AND wallet_id IS NULL
+        AND type = 'credit'
+        AND created_at >= date_trunc('month', NOW())
+      GROUP BY currency
+      ORDER BY amount DESC
+    `);
+    return {
+      available: true,
+      // Definition documented for the UI tooltip.
+      definition: "users who activated a plan (plan_id set, subscription active, not an in-flight trial)",
+      active: num(active.rows[0].count),
+      revenueThisMonth: revenue.rows.map((row: any) => ({
+        currency: row.currency || "NGN",
+        amount: num(row.amount),
+      })),
+    };
+  };
+
+  const transfersSection = async () => {
+    // transfer_queue: amount / currency / status / created_at (db.ts).
+    const byCurrency = await query(`
+      SELECT currency, COUNT(*)::int AS count, COALESCE(SUM(amount), 0) AS volume
+      FROM transfer_queue
+      WHERE created_at > NOW() - INTERVAL '30 days'
+        AND status = 'success'
+      GROUP BY currency
+      ORDER BY volume DESC
+    `);
+    const counts = await query(`
+      SELECT
+        COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '30 days')::int AS total_30d,
+        COUNT(*) FILTER (WHERE created_at > NOW() - INTERVAL '30 days' AND status = 'failed')::int AS failed_30d
+      FROM transfer_queue
+    `);
+    // 30-day daily SUCCESS volume series (KPI chart) — generate_series keeps
+    // zero-volume days so the chart has a continuous axis.
+    const series = await query(`
+      SELECT to_char(d, 'YYYY-MM-DD') AS date,
+             COALESCE(SUM(t.amount), 0) AS volume,
+             COUNT(t.id)::int AS count
+      FROM generate_series(
+        (CURRENT_DATE - INTERVAL '29 days')::date,
+        CURRENT_DATE,
+        '1 day'::interval
+      ) d
+      LEFT JOIN transfer_queue t
+        ON t.created_at >= d
+       AND t.created_at < d + INTERVAL '1 day'
+       AND t.status = 'success'
+      GROUP BY d
+      ORDER BY d ASC
+    `);
+    return {
+      available: true,
+      count30d: num(counts.rows[0].total_30d),
+      failed30d: num(counts.rows[0].failed_30d),
+      volume30d: byCurrency.rows.map((row: any) => ({
+        currency: row.currency || "NGN",
+        count: num(row.count),
+        volume: num(row.volume),
+      })),
+      series30d: series.rows.map((row: any) => ({
+        date: row.date,
+        volume: num(row.volume),
+        count: num(row.count),
+      })),
+    };
+  };
+
+  const cryptoSection = async () => {
+    // crypto_sales: settlement_amount / settlement_currency / status
+    // (features/personal/schema.ts). Volume = completed sales only.
+    const sales = await query(`
+      SELECT COUNT(*)::int AS count, COALESCE(SUM(settlement_amount), 0) AS volume
+      FROM crypto_sales
+      WHERE created_at > NOW() - INTERVAL '30 days'
+        AND status = 'completed'
+    `);
+    // crypto_deposit_sales: ngn_net (Sogo deposits, routes/crypto.ts).
+    const deposits = await query(`
+      SELECT COUNT(*)::int AS count, COALESCE(SUM(ngn_net), 0) AS volume
+      FROM crypto_deposit_sales
+      WHERE created_at > NOW() - INTERVAL '30 days'
+        AND status = 'completed'
+    `);
+    // Pending claims = sales/deposits still awaiting settlement.
+    const pending = await query(`
+      SELECT
+        (SELECT COUNT(*)::int FROM crypto_sales WHERE status IN ('pending', 'processing')) AS sales,
+        (SELECT COUNT(*)::int FROM crypto_deposit_sales WHERE status IN ('pending', 'processing')) AS deposits
+    `);
+    return {
+      available: true,
+      sales30d: { count: num(sales.rows[0].count), volume: num(sales.rows[0].volume) },
+      deposits30d: { count: num(deposits.rows[0].count), volume: num(deposits.rows[0].volume) },
+      pending: { sales: num(pending.rows[0].sales), deposits: num(pending.rows[0].deposits) },
+    };
+  };
+
+  const giftCardsSection = async () => {
+    // giftcard_sell_trades.status: pending|processing|approved|rejected|settled|failed
+    // volume = payout_amount on approved/settled sells (schema.ts).
+    const sells = await query(`
+      SELECT COUNT(*)::int AS count, COALESCE(SUM(payout_amount), 0) AS volume
+      FROM giftcard_sell_trades
+      WHERE created_at > NOW() - INTERVAL '30 days'
+        AND status IN ('approved', 'settled')
+    `);
+    // giftcard_buy_orders.status: pending|completed|failed|refunded
+    const buys = await query(`
+      SELECT COUNT(*)::int AS count, COALESCE(SUM(total_charged), 0) AS volume
+      FROM giftcard_buy_orders
+      WHERE created_at > NOW() - INTERVAL '30 days'
+        AND status = 'completed'
+    `);
+    const pending = await query(`
+      SELECT
+        (SELECT COUNT(*)::int FROM giftcard_sell_trades WHERE status IN ('pending', 'processing')) AS sells,
+        (SELECT COUNT(*)::int FROM giftcard_buy_orders WHERE status = 'pending') AS buys
+    `);
+    return {
+      available: true,
+      sells30d: { count: num(sells.rows[0].count), volume: num(sells.rows[0].volume) },
+      buys30d: { count: num(buys.rows[0].count), volume: num(buys.rows[0].volume) },
+      pending: { sells: num(pending.rows[0].sells), buys: num(pending.rows[0].buys) },
+    };
+  };
+
+  const billsSection = async () => {
+    // Unified bills hub (bill_transactions): total / category / status
+    // ('completed' = successful, features/personal/routes/bills.ts).
+    const totals = await query(`
+      SELECT COUNT(*)::int AS count, COALESCE(SUM(total), 0) AS volume
+      FROM bill_transactions
+      WHERE created_at > NOW() - INTERVAL '30 days'
+        AND status = 'completed'
+    `);
+    const byCategory = await query(`
+      SELECT category, COUNT(*)::int AS count, COALESCE(SUM(total), 0) AS volume
+      FROM bill_transactions
+      WHERE created_at > NOW() - INTERVAL '30 days'
+        AND status = 'completed'
+      GROUP BY category
+      ORDER BY volume DESC
+    `);
+    const pending = await query(
+      `SELECT COUNT(*)::int AS count FROM bill_transactions WHERE status = 'processing'`,
+    );
+    return {
+      available: true,
+      count30d: num(totals.rows[0].count),
+      volume30d: num(totals.rows[0].volume),
+      byCategory: byCategory.rows.map((row: any) => ({
+        category: row.category,
+        count: num(row.count),
+        volume: num(row.volume),
+      })),
+      pending: num(pending.rows[0].count),
+    };
+  };
+
+  const virtualCardsSection = async () => {
+    // virtual_cards.status: pending|active|frozen|terminated|failed;
+    // balance is the funded USD balance (features/personal/virtualcards.ts).
+    const r = await query(`
+      SELECT
+        COUNT(*) FILTER (WHERE status = 'active')::int AS active,
+        COALESCE(SUM(balance) FILTER (WHERE status = 'active'), 0) AS funded_volume
+      FROM virtual_cards
+    `);
+    return {
+      available: true,
+      active: num(r.rows[0].active),
+      fundedVolume: num(r.rows[0].funded_volume),
+    };
+  };
+
+  const circlesSection = async () => {
+    // savings_circles.status: forming|active|completed|cancelled;
+    // savings_circle_members.status: invited|active|left|removed (schema.ts).
+    const circles = await query(
+      `SELECT COUNT(*)::int AS count FROM savings_circles WHERE status = 'active'`,
+    );
+    const members = await query(
+      `SELECT COUNT(*)::int AS count FROM savings_circle_members WHERE status = 'active'`,
+    );
+    return {
+      available: true,
+      activeCircles: num(circles.rows[0].count),
+      activeMembers: num(members.rows[0].count),
+    };
+  };
+
+  const potsSection = async () => {
+    // Splits: status pending|settled|cancelled; Pots: status open|closed.
+    // "Total contributed" for pots = SUM(balance) of open pots (the net of
+    // contributions) + pending splits' full split amount.
+    const splits = await query(`
+      SELECT COUNT(*)::int AS count, COALESCE(SUM(total_amount), 0) AS amount
+      FROM splits
+      WHERE status = 'pending'
+    `);
+    const pots = await query(`
+      SELECT COUNT(*)::int AS count, COALESCE(SUM(balance), 0) AS balance
+      FROM pots
+      WHERE status = 'open'
+    `);
+    const contributed = await query(
+      `SELECT COALESCE(SUM(amount), 0) AS total FROM pot_contributions`,
+    );
+    return {
+      available: true,
+      openSplits: num(splits.rows[0].count),
+      openSplitsAmount: num(splits.rows[0].amount),
+      openPots: num(pots.rows[0].count),
+      openPotsBalance: num(pots.rows[0].balance),
+      totalContributed: num(contributed.rows[0].total),
+    };
+  };
+
+  const liveSection = async () => {
+    // live_sessions.created_at / live_gifts.total_amount (schema.ts + live.ts).
+    const sessions = await query(`
+      SELECT COUNT(*)::int AS count
+      FROM live_sessions
+      WHERE created_at > NOW() - INTERVAL '30 days'
+    `);
+    const gifts = await query(`
+      SELECT COUNT(*)::int AS count, COALESCE(SUM(total_amount), 0) AS value
+      FROM live_gifts
+      WHERE created_at > NOW() - INTERVAL '30 days'
+        AND status = 'completed'
+    `);
+    return {
+      available: true,
+      sessions30d: num(sessions.rows[0].count),
+      gifts30d: { count: num(gifts.rows[0].count), value: num(gifts.rows[0].value) },
+    };
+  };
+
+  const referralsSection = async () => {
+    // referral_bonuses (migrations.ts): one row per converted referral.
+    const bonuses = await query(`
+      SELECT
+        COUNT(DISTINCT referrer_user_id)::int AS referrers,
+        COUNT(*) FILTER (WHERE status = 'paid')::int AS completed,
+        COALESCE(SUM(amount) FILTER (WHERE status = 'paid'), 0) AS total
+      FROM referral_bonuses
+    `);
+    // Users who signed up through a referral link (users.referred_by).
+    const invited = await query(
+      `SELECT COUNT(*)::int AS count FROM users WHERE referred_by IS NOT NULL`,
+    );
+    return {
+      available: true,
+      referrers: num(bonuses.rows[0].referrers),
+      completedBonuses: num(bonuses.rows[0].completed),
+      bonusTotal: num(bonuses.rows[0].total),
+      referredUsers: num(invited.rows[0].count),
+    };
+  };
+
+  const disputesSection = async () => {
+    // transaction_disputes.status: open|under_review|resolved|closed|rejected.
+    const r = await query(`
+      SELECT COUNT(*)::int AS count
+      FROM transaction_disputes
+      WHERE status IN ('open', 'under_review')
+    `);
+    return { available: true, open: num(r.rows[0].count) };
+  };
+
+  try {
+    const settled = await Promise.allSettled([
+      usersSection(),
+      kycSection(),
+      subscriptionsSection(),
+      transfersSection(),
+      cryptoSection(),
+      giftCardsSection(),
+      billsSection(),
+      virtualCardsSection(),
+      circlesSection(),
+      potsSection(),
+      liveSection(),
+      referralsSection(),
+      disputesSection(),
+    ]);
+    const keys = [
+      "users",
+      "kyc",
+      "subscriptions",
+      "transfers",
+      "crypto",
+      "giftCards",
+      "bills",
+      "virtualCards",
+      "savingsCircles",
+      "pots",
+      "live",
+      "referrals",
+      "disputes",
+    ] as const;
+    const sections: Record<string, unknown> = {};
+    settled.forEach((outcome, i) => {
+      const key = keys[i];
+      if (outcome.status === "fulfilled") {
+        sections[key] = outcome.value;
+      } else {
+        // Fail-open: log loudly, expose an explicit unavailable marker so the
+        // dashboard renders "—" for this section instead of lying with zeros.
+        const reason: string =
+          (outcome.reason as any)?.message || String(outcome.reason || "unknown error");
+        console.error(`[admin/overview] section "${key}" failed (fail-open): ${reason}`);
+        sections[key] = { available: false, error: reason };
+      }
+    });
+
+    res.json({
+      success: true,
+      generatedAt: new Date().toISOString(),
+      sections,
+    });
+  } catch (error: any) {
+    console.error("Admin overview error:", error);
+    res.status(500).json({ success: false, error: error.message || "Failed to build overview" });
+  }
+});
+
 // Admin Wallet
 protectedRouter.get("/wallet", requirePermission('view_dashboard'), async (req, res) => {
   try {
@@ -613,35 +1068,89 @@ protectedRouter.get("/revenue", requirePermission('view_dashboard'), async (req,
 
 protectedRouter.get("/wallet/history", requirePermission('view_dashboard'), async (req, res) => {
   try {
-    const walletRes = await query(`SELECT id FROM wallets WHERE business_id IS NULL AND user_id IS NULL`);
-    if (walletRes.rows.length === 0) {
-        return res.json({ success: true, transactions: [] });
-    }
-    const walletId = walletRes.rows[0].id;
+    // PLATFORM LEDGER — aggregates ALL internal (owner-less) wallets. Older
+    // deployments accumulate several internal wallets (one per currency plus
+    // legacy duplicates); the previous implementation picked rows[0] with no
+    // ORDER BY, which silently returned an arbitrary — and often EMPTY —
+    // wallet. That is why this page "stopped returning history". All internal
+    // wallets are now aggregated, paginated and filterable, and the real pool
+    // movements (including <ref>-PLATFORM manual-settlement mirrors, which DO
+    // hit the pool balance) are visible for audit.
+    const page = Math.max(1, parseInt(req.query.page as string) || 1);
+    const perPage = Math.min(Math.max(parseInt((req.query.perPage || req.query.limit) as string) || 100, 1), 200);
+    const offset = (page - 1) * perPage;
+    const direction = String(req.query.direction || "").toLowerCase();
+    const search = String(req.query.search || "").trim();
+    const startDate = req.query.startDate as string;
+    const endDate = req.query.endDate as string;
 
-    // PLATFORM LEDGER = mirror of the provider pool account. Show ONLY rows
-    // that correspond to real pool movements (fundings in, payouts out, vendor
-    // settlements, provider reversals). Internal allocation pairs ("-USER",
-    // "-MERCHANT", revenue mirrors, transfer holds) never touched the pool —
-    // filter them defensively so legacy/un-migrated rows can't pollute the
-    // history either.
+    const walletsRes = await query(
+      `SELECT id, balance, currency, created_at FROM wallets WHERE business_id IS NULL AND user_id IS NULL ORDER BY created_at ASC`
+    );
+    if (walletsRes.rows.length === 0) {
+      return res.json({ success: true, transactions: [], wallets: [], totals: { inflow: 0, outflow: 0 }, pagination: { page, perPage, total: 0, totalPages: 0 } });
+    }
+    const walletIds: string[] = walletsRes.rows.map((w: any) => w.id);
+
+    const params: any[] = [walletIds];
+    const where: string[] = [
+      `t.wallet_id = ANY($1::uuid[])`,
+      `t.transaction_type NOT IN ('fee', 'subscription')`,
+      `t.reference NOT LIKE '%-USER'`,
+      `t.reference NOT LIKE '%-MERCHANT'`,
+      `t.description NOT LIKE 'Platform Wallet Debit for Revenue%'`,
+      `t.description NOT LIKE 'Platform Wallet Credit (Revenue Reversal)%'`,
+      `t.description NOT LIKE 'Platform Wallet Credit for Transfer%'`,
+      `t.description NOT LIKE 'Reversal of platform hold%'`,
+      `t.description NOT IN ('Bill Payment Received', 'Savings Withdrawal Received', 'Subscription Charge Collected')`,
+    ];
+    if (direction === "credit" || direction === "debit") {
+      params.push(direction);
+      where.push(`t.direction = $${params.length}`);
+    }
+    if (search) {
+      params.push(`%${search}%`);
+      where.push(`(t.reference ILIKE $${params.length} OR t.description ILIKE $${params.length})`);
+    }
+    if (startDate) {
+      params.push(startDate);
+      where.push(`t.created_at >= $${params.length}`);
+    }
+    if (endDate) {
+      const endDateTime = new Date(endDate);
+      endDateTime.setHours(23, 59, 59, 999);
+      params.push(endDateTime.toISOString());
+      where.push(`t.created_at <= $${params.length}`);
+    }
+    const whereSql = `WHERE ${where.join(" AND ")}`;
+
+    const totalsRes = await query(
+      `SELECT
+         COALESCE(SUM(CASE WHEN t.direction = 'credit' THEN t.amount END), 0) AS inflow,
+         COALESCE(SUM(CASE WHEN t.direction = 'debit' THEN t.amount END), 0) AS outflow,
+         COUNT(*)::int AS total
+       FROM transactions t ${whereSql}`,
+      params,
+    );
+    const total = totalsRes.rows[0]?.total || 0;
+
     const transactions = await query(
-        `SELECT * FROM transactions 
-         WHERE wallet_id = $1 
-         AND transaction_type NOT IN ('fee', 'subscription')
-         AND reference NOT LIKE '%-USER'
-         AND reference NOT LIKE '%-MERCHANT'
-         AND reference NOT LIKE '%-PLATFORM'
-         AND description NOT LIKE 'Platform Wallet Debit for Revenue%'
-         AND description NOT LIKE 'Platform Wallet Credit (Revenue Reversal)%'
-         AND description NOT LIKE 'Platform Wallet Credit for Transfer%'
-         AND description NOT LIKE 'Reversal of platform hold%'
-         AND description NOT IN ('Bill Payment Received', 'Savings Withdrawal Received', 'Subscription Charge Collected')
-         ORDER BY created_at DESC`,
-        [walletId]
+        `SELECT t.*, w.currency AS wallet_currency
+         FROM transactions t
+         JOIN wallets w ON w.id = t.wallet_id
+         ${whereSql}
+         ORDER BY t.created_at DESC
+         LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+        [...params, perPage, offset],
     );
 
-    res.json({ success: true, transactions: transactions.rows });
+    res.json({
+      success: true,
+      transactions: transactions.rows,
+      wallets: walletsRes.rows.map((w: any) => ({ id: w.id, balance: Number(w.balance), currency: w.currency })),
+      totals: { inflow: Number(totalsRes.rows[0]?.inflow || 0), outflow: Number(totalsRes.rows[0]?.outflow || 0) },
+      pagination: { page, perPage, total, totalPages: Math.ceil(total / perPage) },
+    });
 
   } catch (error) {
     console.error("Get Admin Wallet History Error:", error);
@@ -1428,6 +1937,13 @@ protectedRouter.get("/transactions", requirePermission('view_dashboard'), async 
         const reference = req.query.reference as string;
         const status = req.query.status as string;
         const businessId = req.query.businessId as string;
+        // Additional filters the admin UI sends — silently ignored before,
+        // which made the ledger look broken whenever a filter was used.
+        const userId = req.query.userId as string;
+        const direction = String(req.query.direction || req.query.type || "").toLowerCase();
+        const transactionType = String(req.query.transactionType || req.query.transaction_type || "").trim();
+        const currency = String(req.query.currency || "").trim().toUpperCase();
+        const walletId = req.query.walletId as string;
 
         const params: any[] = [];
         const transactionFilters: string[] = [];
@@ -1460,6 +1976,34 @@ protectedRouter.get("/transactions", requirePermission('view_dashboard'), async 
 
         if (status && status !== 'all') {
             addSharedFilter("t.status = ?", "tq.status = ?", status);
+        }
+
+        if (userId) {
+            addSharedFilter("t.user_id = ?", "tq.initiated_by = ?", userId);
+        }
+
+        if (direction === 'credit' || direction === 'debit') {
+            addSharedFilter("t.direction = ?", "false", direction);
+        }
+
+        if (currency) {
+            addSharedFilter("UPPER(t.currency) = ?", "UPPER(tq.currency) = ?", currency);
+        }
+
+        if (walletId) {
+            addSharedFilter("t.wallet_id = ?", "tq.wallet_id = ?", walletId);
+        }
+
+        if (transactionType) {
+            if (transactionType === 'transfer') {
+                // Transfers live on the transfer_queue side only — exclude the
+                // transactions side entirely (it mirrors them, already deduped).
+                // NOTE: literal conditions (no bind placeholders).
+                transactionFilters.push("false");
+                transferFilters.push("true");
+            } else {
+                addSharedFilter("t.transaction_type = ?", "false", transactionType);
+            }
         }
 
         const transactionWhere = transactionFilters.length
@@ -1560,19 +2104,28 @@ protectedRouter.get("/transactions", requirePermission('view_dashboard'), async 
         `;
         const combinedParams = [...params, perPage, offset];
 
-        const result = await query(combinedQuery, combinedParams);
-
-        // Get total count
-        const countQuery = `
-            WITH combined AS (
+        // Single round trip: the window function counts the FULL filtered set
+        // without re-running the UNION a second time.
+        const result = await query(
+            `WITH combined AS (
                 ${transactionsQuery}
                 UNION ALL
                 ${transfersQuery}
             )
-            SELECT COUNT(*) as total FROM combined
-        `;
-        const countResult = await query(countQuery, params);
-        const total = parseInt(countResult.rows[0].total);
+            SELECT *, COUNT(*) OVER() AS _total FROM combined
+            ORDER BY created_at DESC
+            LIMIT $${limitParam} OFFSET $${offsetParam}`,
+            combinedParams,
+        );
+        let total = result.rows.length ? parseInt(result.rows[0]._total) : 0;
+        if (!result.rows.length && offset === 0) {
+            const countResult = await query(
+                `WITH combined AS (${transactionsQuery} UNION ALL ${transfersQuery})
+                 SELECT COUNT(*) as total FROM combined`,
+                params,
+            );
+            total = parseInt(countResult.rows[0].total);
+        }
 
         res.json({ 
             success: true, 
@@ -1764,11 +2317,17 @@ protectedRouter.get("/transactions/pending-settlement", requirePermission('view_
 protectedRouter.post("/transactions/settle", requirePermission('manage_businesses'), async (req, res) => {
     const client = await pool.connect();
     try {
-        const { reference, force } = req.body;
-        
+        const { reference, force, reason, confirm_real_payment } = req.body;
+
         if (!reference) {
             client.release();
             return res.status(400).json({ success: false, error: "Reference is required" });
+        }
+        if (!reason || String(reason).trim().length < 4) {
+            client.release();
+            // Required so the ledger history reflects WHY a settlement happened
+            // (the ₦50M phantom balance on a QA account had no such trail).
+            return res.status(400).json({ success: false, error: "A settlement reason (min 4 chars) is required — it is written to the ledger for audit" });
         }
 
         // 1. Fetch Transaction
@@ -1778,6 +2337,19 @@ protectedRouter.post("/transactions/settle", requirePermission('manage_businesse
             return res.status(404).json({ success: false, error: "Transaction not found" });
         }
         const transaction = txRes.rows[0];
+
+        // 1b. PHANTOM-CREDIT GUARD — pending 'invoice' rows are written BEFORE
+        // any real payment arrives (the payer may never complete checkout).
+        // Settling one without a real payment created ₦50M out of thin air on
+        // production. Require the admin to explicitly confirm a real payment
+        // (or use force) before such a row may be settled.
+        if (transaction.transaction_type === 'invoice' && transaction.status === 'pending' && !force && !confirm_real_payment) {
+            client.release();
+            return res.status(409).json({
+                success: false,
+                error: "This is a PENDING invoice credit — no webhook has confirmed a real payment. Pass confirm_real_payment: true only after verifying the money actually arrived, or use force.",
+            });
+        }
 
         // 2. Check/Create Settlement Record
         let settlementRes = await query(`SELECT * FROM settlements WHERE transaction_id = $1`, [transaction.id]);
@@ -1806,7 +2378,7 @@ protectedRouter.post("/transactions/settle", requirePermission('manage_businesse
                   userWalletId = wRes.rows[0].id;
              }
         }
-        
+
         if (!userWalletId) {
              client.release();
              return res.status(400).json({ success: false, error: "User wallet not found for this transaction" });
@@ -1815,14 +2387,38 @@ protectedRouter.post("/transactions/settle", requirePermission('manage_businesse
         // 4. Atomic Settlement Execution
         await client.query('BEGIN');
 
-        // Check Platform Wallet
-        const platformWalletRes = await client.query(`SELECT id FROM wallets WHERE business_id IS NULL AND user_id IS NULL`);
+        // Platform wallet — resolve deterministically for the transaction's
+        // currency (multiple internal wallets exist; rows[0] used to pick an
+        // arbitrary one and could debit a wallet unrelated to this currency).
+        const txCurrency = (transaction.currency || 'NGN').toUpperCase();
+        const platformWalletRes = await client.query(
+            `SELECT id, balance FROM wallets
+              WHERE business_id IS NULL AND user_id IS NULL
+              ORDER BY (UPPER(currency) = $1) DESC, created_at ASC
+              LIMIT 1`,
+            [txCurrency]
+        );
         let platformWalletId;
+        let platformBalance = 0;
         if (platformWalletRes.rows.length === 0) {
-             const newWallet = await client.query(`INSERT INTO wallets (status, currency) VALUES ('active', 'NGN') RETURNING id`);
+             const newWallet = await client.query(`INSERT INTO wallets (status, currency) VALUES ('active', $1) RETURNING id, balance`, [txCurrency]);
              platformWalletId = newWallet.rows[0].id;
         } else {
              platformWalletId = platformWalletRes.rows[0].id;
+             platformBalance = Number(platformWalletRes.rows[0].balance || 0);
+        }
+
+        // 4b. PLATFORM FUNDS GUARD — the platform wallet is the pool that
+        // funds manual settlements. Crediting a user more than the pool holds
+        // creates unbacked money (the pool went to −₦50.5M this way). Block
+        // unless the admin explicitly forces it with a recorded reason.
+        if (Number(transaction.amount) > platformBalance && !force) {
+            await client.query('ROLLBACK');
+            client.release();
+            return res.status(409).json({
+                success: false,
+                error: `Platform pool has insufficient funds: balance ${txCurrency} ${platformBalance.toLocaleString()} < amount ${txCurrency} ${Number(transaction.amount).toLocaleString()}. Settling would create unbacked money. Verify a real payment, fund the pool, or pass force: true (recorded in the audit log).`,
+            });
         }
 
         // Check if Platform was already debited for this specific transaction
@@ -1834,14 +2430,14 @@ protectedRouter.post("/transactions/settle", requirePermission('manage_businesse
 
         let creditUser = false;
         let debitPlatform = false;
-        let settlementNote = "Manual Settlement";
+        let settlementNote = `Manual Settlement — ${String(reason).trim().slice(0, 200)}`;
 
         if (platformDebited) {
              // Platform already debited. Likely partial failure where User wasn't credited.
              // We MUST credit user to fix the state.
              creditUser = true;
              settlementNote += " (Fix: User Credit Only)";
-             
+
              // Safety check: If transaction was success, maybe user WAS credited?
              // But if admin is running this, we assume they verified user wasn't credited.
              // If 'force' is not used, we warn if it looks suspicious.
@@ -1853,14 +2449,14 @@ protectedRouter.post("/transactions/settle", requirePermission('manage_businesse
         } else {
              // Platform NOT debited.
              debitPlatform = true;
-             
+
              if (transaction.status === 'success') {
                   // Transaction is success, but Platform not debited.
                   // This implies User was credited (normal flow) but Platform debit failed or wasn't done.
                   // So we only debit platform.
                   creditUser = false;
                   settlementNote += " (Fix: Platform Debit Only)";
-                  
+
                   if (force) {
                        creditUser = true; // Force credit user too
                        settlementNote += " + Force Credit";
@@ -1869,6 +2465,7 @@ protectedRouter.post("/transactions/settle", requirePermission('manage_businesse
                   // Transaction is pending/failed. Full settlement needed.
                   creditUser = true;
                   settlementNote += " (Full)";
+                  if (force) settlementNote += " + Force (platform funds guard bypassed)";
              }
         }
 
@@ -1912,8 +2509,20 @@ protectedRouter.post("/transactions/settle", requirePermission('manage_businesse
         await client.query('COMMIT');
         client.release();
 
-        res.json({ 
-            success: true, 
+        // AUDIT — every manual settlement is written to the audit trail with
+        // the admin identity, the reason and whether the funds guard was
+        // bypassed, so the ledger history always explains why money moved.
+        logAuditEvent({
+            userId: (req as any).admin?.id || null,
+            action: "transaction.manual_settle",
+            entityType: "transaction",
+            entityId: transaction.id,
+            oldValues: { status: transaction.status, platform_balance_before: platformBalance },
+            newValues: { reference, amount: transaction.amount, currency: txCurrency, note: settlementNote, forced: !!force },
+        }).catch(() => {});
+
+        res.json({
+            success: true,
             message: "Transaction settled successfully",
             details: settlementNote
         });
@@ -4528,7 +5137,7 @@ protectedRouter.put("/maintenance-mode", requirePermission('manage_settings'), a
                         body: enabled
                             ? 'Metricorex is undergoing maintenance. Some features may be unavailable.'
                             : 'Maintenance complete - Metricorex is fully back up. Thank you for your patience!',
-                        androidChannelId: 'general-v2',
+                        androidChannelId: 'general-v3',
                     }, 'maintenance');
                 } catch (pushErr: any) {
                     console.warn('Maintenance push fan-out failed:', pushErr?.message);
@@ -4634,12 +5243,12 @@ protectedRouter.put("/settings/app-store-urls", requirePermission('manage_settin
         if (app_store_url !== undefined) {
             const app = validUrl(app_store_url);
             if (app === null) return res.status(400).json({ success: false, error: "app_store_url must be a valid https:// (or market://) URL" });
-            await setSetting("app_store_url", app, "Apple App Store download link for the Metroflow mobile app");
+            await setSetting("app_store_url", app, "Apple App Store download link for the Metricorex mobile app");
         }
         if (play_store_url !== undefined) {
             const play = validUrl(play_store_url);
             if (play === null) return res.status(400).json({ success: false, error: "play_store_url must be a valid https:// (or market://) URL" });
-            await setSetting("play_store_url", play, "Google Play Store download link for the Metroflow mobile app");
+            await setSetting("play_store_url", play, "Google Play Store download link for the Metricorex mobile app");
         }
         const [appStore, playStore] = await Promise.all([getSetting("app_store_url"), getSetting("play_store_url")]);
         console.log(`[admin] app store URLs updated by admin ${req.admin?.adminId}`);
@@ -4929,6 +5538,8 @@ protectedRouter.delete("/announcements/:id", requirePermission('manage_settings'
 // ============================================================================
 
 const APP_VERSION_PLATFORMS = ["ios", "android"];
+const APP_VERSION_APP_TYPES = ["personal", "business"];
+const APP_VERSION_URL_TYPES = ["store", "custom"];
 
 // APK uploads: memory storage, 500 MB ceiling (matches the global multer cap),
 // .apk extension + APK mime (or generic octet-stream) only.
@@ -4949,6 +5560,12 @@ const uploadSingleApk = multer({
   },
 }).single('apk');
 
+/**
+ * Simplified release payload (2026-11). The admin console no longer asks for
+ * version numbers — it publishes: app (personal/business) + platform + a
+ * download URL (store or custom) + force update + the "new release available"
+ * toggle. Version columns are auto-assigned server-side for legacy clients.
+ */
 const parseAppVersionPayload = (body: any, { forCreate }: { forCreate: boolean }) => {
   const errors: string[] = [];
   const out: Record<string, any> = {};
@@ -4962,17 +5579,59 @@ const parseAppVersionPayload = (body: any, { forCreate }: { forCreate: boolean }
     }
   }
 
-  if (body.version_name !== undefined || forCreate) {
-    const versionName = String(body.version_name ?? "").trim();
-    if (!versionName) errors.push("version_name is required");
-    else if (versionName.length > 32) errors.push("version_name must be 32 characters or fewer");
-    else out.version_name = versionName;
+  // App the release belongs to — drives the in-app pop (Personal or Business)
+  // and which marketing-site section may show its store CTA.
+  if (body.app_type !== undefined) {
+    const appType = String(body.app_type || "").toLowerCase().trim();
+    if (!APP_VERSION_APP_TYPES.includes(appType)) {
+      errors.push("app_type must be 'personal' or 'business'");
+    } else {
+      out.app_type = appType;
+    }
+  } else if (forCreate) {
+    out.app_type = "business";
   }
 
-  if (body.version_code !== undefined || forCreate) {
-    const code = parseInt(String(body.version_code), 10);
-    if (!Number.isFinite(code) || code <= 0) errors.push("version_code must be a positive integer (the build number)");
-    else out.version_code = code;
+  // Whether the passed URL is a store listing (site shows the CTA) or a
+  // custom link (mobile-only — never rendered on the marketing site).
+  if (body.url_type !== undefined) {
+    const urlType = String(body.url_type || "").toLowerCase().trim();
+    if (!APP_VERSION_URL_TYPES.includes(urlType)) {
+      errors.push("url_type must be 'store' or 'custom'");
+    } else {
+      out.url_type = urlType;
+    }
+  } else if (forCreate) {
+    out.url_type = "store";
+  }
+
+  // Version columns are now OPTIONAL — auto-assigned when omitted so legacy
+  // app builds keep their comparison-based flow working.
+  if (body.version_name !== undefined) {
+    const versionName = String(body.version_name ?? "").trim();
+    if (!versionName) {
+      if (!forCreate) out.version_name = null; // COALESCE keeps the old value
+      // On create an absent/blank name falls through to auto-assignment.
+    } else if (versionName.length > 32) {
+      errors.push("version_name must be 32 characters or fewer");
+    } else {
+      out.version_name = versionName;
+    }
+  }
+
+  if (body.version_code !== undefined) {
+    const raw = String(body.version_code ?? "").trim();
+    if (raw === "") {
+      if (!forCreate) out.version_code = null;
+      // On create an absent code falls through to auto-assignment.
+    } else {
+      const code = parseInt(raw, 10);
+      if (!Number.isFinite(code) || code <= 0) {
+        errors.push("version_code must be a positive integer (the build number)");
+      } else {
+        out.version_code = code;
+      }
+    }
   }
 
   if (body.min_supported_version_code !== undefined) {
@@ -4986,7 +5645,14 @@ const parseAppVersionPayload = (body: any, { forCreate }: { forCreate: boolean }
   }
 
   if (body.force_update !== undefined) out.force_update = body.force_update === true || body.force_update === "true";
+
+  // is_active marks the CURRENT release row for its app+platform (drives the
+  // site store CTA + APK slot). update_available is the admin's "new release
+  // available" switch — ON means every user gets the in-app update modal.
   if (body.is_active !== undefined) out.is_active = body.is_active === true || body.is_active === "true";
+  if (body.update_available !== undefined) {
+    out.update_available = body.update_available === true || body.update_available === "true";
+  }
 
   if (body.release_notes !== undefined) {
     // Empty string means "clear" (COALESCE on the server keeps '' as the new value).
@@ -5006,14 +5672,33 @@ const parseAppVersionPayload = (body: any, { forCreate }: { forCreate: boolean }
   return { out, errors };
 };
 
+/** One CURRENT release per app+platform: everything else stands down. */
+async function demoteSiblingReleases(appType: string, platform: string, keepId: string) {
+  await query(
+    `UPDATE app_versions
+     SET is_active = FALSE, update_available = FALSE, updated_at = CURRENT_TIMESTAMP
+     WHERE app_type = $1 AND platform = $2 AND id <> $3 AND (is_active = TRUE OR update_available = TRUE)`,
+    [appType, platform, keepId],
+  );
+}
+
+/** Next free version_code for a platform (UNIQUE constraint is platform-wide). */
+async function nextVersionCode(platform: string): Promise<number> {
+  const res = await query(
+    `SELECT COALESCE(MAX(version_code), 12) + 1 AS next_code FROM app_versions WHERE platform = $1`,
+    [platform],
+  );
+  return Number(res.rows[0]?.next_code || 13);
+}
+
 /**
  * GET /admin/app-versions
- * List every tracked mobile release (both platforms), newest first.
+ * List every tracked mobile release (both apps, both platforms), newest first.
  */
 protectedRouter.get("/app-versions", requirePermission('manage_settings'), async (req: AuthenticatedAdminRequest, res) => {
     try {
         const result = await query(
-            `SELECT * FROM app_versions ORDER BY platform ASC, version_code DESC, created_at DESC`,
+            `SELECT * FROM app_versions ORDER BY app_type ASC, platform ASC, version_code DESC, created_at DESC`,
         );
         res.json({ success: true, data: result.rows });
     } catch (error: any) {
@@ -5023,9 +5708,11 @@ protectedRouter.get("/app-versions", requirePermission('manage_settings'), async
 
 /**
  * POST /admin/app-versions
- * Publish a new mobile release. Once active, app builds with a lower
- * version_code are prompted to update (forced when force_update is set or
- * they are below min_supported_version_code).
+ * Publish a release the SIMPLE way: { app_type, platform, url_type, store_url,
+ * force_update, update_available }. Version columns are auto-assigned, the
+ * previous release for the same app+platform is stood down automatically, and
+ * once update_available is ON every user of that app gets the in-app update
+ * modal instantly (forced when force_update is also ON).
  */
 protectedRouter.post("/app-versions", requirePermission('manage_settings'), async (req: AuthenticatedAdminRequest, res) => {
     try {
@@ -5034,24 +5721,32 @@ protectedRouter.post("/app-versions", requirePermission('manage_settings'), asyn
             return res.status(400).json({ success: false, error: errors.join("; ") });
         }
 
+        const versionCode = out.version_code ?? (await nextVersionCode(out.platform));
+        const versionName = out.version_name ?? `1.0.${versionCode}`;
+
         const result = await query(
             `INSERT INTO app_versions
                 (platform, version_name, version_code, force_update, min_supported_version_code,
-                 release_notes, store_url, is_active, created_by)
-             VALUES ($1, $2, $3, COALESCE($4, FALSE), $5, $6, $7, COALESCE($8, TRUE), $9)
+                 release_notes, store_url, is_active, app_type, url_type, update_available, created_by)
+             VALUES ($1, $2, $3, COALESCE($4, FALSE), $5, $6, $7, COALESCE($8, TRUE), $9, $10, COALESCE($11, FALSE), $12)
              RETURNING *`,
             [
                 out.platform,
-                out.version_name,
-                out.version_code,
+                versionName,
+                versionCode,
                 out.force_update ?? false,
                 out.min_supported_version_code ?? null,
                 out.release_notes ?? null,
                 out.store_url ?? null,
                 out.is_active ?? true,
+                out.app_type ?? "business",
+                out.url_type ?? "store",
+                out.update_available ?? false,
                 req.admin?.adminId || null,
             ],
         );
+        // Publishing a release makes it THE current one for its app+platform.
+        await demoteSiblingReleases(out.app_type ?? "business", out.platform, result.rows[0].id);
         res.json({ success: true, data: result.rows[0] });
     } catch (error: any) {
         if (error?.code === "23505") {
@@ -5066,8 +5761,8 @@ protectedRouter.post("/app-versions", requirePermission('manage_settings'), asyn
 
 /**
  * PUT /admin/app-versions/:id
- * Partial update — toggle force_update / is_active, raise the support floor,
- * edit notes or the store link.
+ * Partial update — flip the "new release available" toggle, force update,
+ * swap the URL (store/custom) or restyle the row.
  */
 protectedRouter.put("/app-versions/:id", requirePermission('manage_settings'), async (req: AuthenticatedAdminRequest, res) => {
     try {
@@ -5086,8 +5781,11 @@ protectedRouter.put("/app-versions/:id", requirePermission('manage_settings'), a
                 release_notes = COALESCE($6, release_notes),
                 store_url = COALESCE($7, store_url),
                 is_active = COALESCE($8, is_active),
+                app_type = COALESCE($9, app_type),
+                url_type = COALESCE($10, url_type),
+                update_available = COALESCE($11, update_available),
                 updated_at = CURRENT_TIMESTAMP
-             WHERE id = $9
+             WHERE id = $12
              RETURNING *`,
             [
                 out.platform ?? null,
@@ -5098,13 +5796,22 @@ protectedRouter.put("/app-versions/:id", requirePermission('manage_settings'), a
                 out.release_notes ?? null,
                 out.store_url ?? null,
                 out.is_active ?? null,
+                out.app_type ?? null,
+                out.url_type ?? null,
+                out.update_available ?? null,
                 req.params.id,
             ],
         );
         if (result.rows.length === 0) {
             return res.status(404).json({ success: false, error: "App release not found" });
         }
-        res.json({ success: true, data: result.rows[0] });
+        const row = result.rows[0];
+        // Turning a release ON (current or "new release available") stands its
+        // siblings down so only ONE release per app+platform ever prompts.
+        if (row.is_active === true || row.update_available === true) {
+            await demoteSiblingReleases(row.app_type, row.platform, row.id);
+        }
+        res.json({ success: true, data: row });
     } catch (error: any) {
         if (error?.code === "23505") {
             return res.status(409).json({
@@ -5184,6 +5891,142 @@ protectedRouter.delete("/app-versions/:id/apk", requirePermission('manage_settin
 });
 
 // ============================================================================
+// Direct APK slots — Personal / Business (system_settings-backed)
+// ============================================================================
+// The marketing site renders TWO separate Android APK downloads ("Personal
+// app — Android APK" and "Business app — Android APK"), each driven by its
+// own settings keys (personal_apk_url/personal_apk_version,
+// business_apk_url/business_apk_version). This mirrors the single-slot
+// /app-versions/:id/apk flow (memory multer → uploadMediaBuffer on R2 →
+// sha256 recorded) but stores the resulting URL in system_settings per slot.
+// The legacy single slot (app_versions.apk_url) is untouched and keeps
+// feeding GET /public/app-links apk_url as a backward-compat alias.
+
+const APK_SLOTS = ["personal", "business"] as const;
+type ApkSlot = (typeof APK_SLOTS)[number];
+
+const isValidApkSlot = (v: unknown): v is ApkSlot =>
+    APK_SLOTS.includes(String(v || "").trim().toLowerCase() as ApkSlot);
+
+/**
+ * GET /admin/settings/apk-slots
+ * Current per-slot APK state for the admin console cards (empty string =
+ * slot not configured). Includes the legacy app_versions apk_url for context.
+ */
+protectedRouter.get("/settings/apk-slots", requirePermission('manage_settings'), async (req: AuthenticatedAdminRequest, res) => {
+    try {
+        const [personalUrl, personalVersion, businessUrl, businessVersion] = await Promise.all([
+            getSetting("personal_apk_url"),
+            getSetting("personal_apk_version"),
+            getSetting("business_apk_url"),
+            getSetting("business_apk_version"),
+        ]);
+        res.json({
+            success: true,
+            data: {
+                personal_apk_url: personalUrl || "",
+                personal_apk_version: personalVersion || "",
+                business_apk_url: businessUrl || "",
+                business_apk_version: businessVersion || "",
+            },
+        });
+    } catch (error: any) {
+        res.status(500).json({ success: false, error: error.message || "Failed to load APK slots" });
+    }
+});
+
+/**
+ * POST /admin/settings/apk-slot  (multipart field: "apk"; fields: slot, version?)
+ * Upload the signed release APK for one slot (personal|business). Stored via
+ * the media service (R2 first) with size + SHA-256 recorded; the URL and the
+ * optional version label land in system_settings under {slot}_apk_url /
+ * {slot}_apk_version. Re-uploading replaces the previous APK for that slot.
+ */
+protectedRouter.post("/settings/apk-slot", requirePermission('manage_settings'), uploadSingleApk, async (req: AuthenticatedAdminRequest, res) => {
+    try {
+        const slot = String(req.body?.slot || "").trim().toLowerCase();
+        if (!isValidApkSlot(slot)) {
+            return res.status(400).json({ success: false, error: "slot must be 'personal' or 'business'" });
+        }
+        const file = (req as any).file as any | undefined;
+        if (!file) return res.status(400).json({ success: false, error: "apk file is required (multipart field 'apk')" });
+        const version = String(req.body?.version || "").trim().slice(0, 32);
+
+        const up = await uploadMediaBuffer({
+            buffer: file.buffer,
+            originalname: file.originalname,
+            mimeType: file.mimetype || 'application/vnd.android.package-archive',
+            folder: 'app-releases',
+        });
+        const sha256 = crypto.createHash('sha256').update(file.buffer).digest('hex');
+        await setSetting(`${slot}_apk_url`, up.url, `Direct APK download URL for the ${slot} mobile app (marketing site)`);
+        await setSetting(`${slot}_apk_version`, version, `Version label for the ${slot} mobile app APK`);
+        try {
+            logAuditEvent({
+                userId: (req.admin as any)?.adminId,
+                action: 'apk_upload',
+                entityType: 'apk_slot',
+                entityId: slot,
+                newValues: { slot, size: file.size, sha256, url: up.url, version },
+            }).catch(() => {});
+        } catch { /* */ }
+        res.json({
+            success: true,
+            message: "APK uploaded",
+            data: { slot, apk_url: up.url, apk_version: version, apk_size_bytes: file.size, apk_sha256: sha256 },
+        });
+    } catch (error: any) {
+        res.status(500).json({ success: false, error: error.message || "APK upload failed" });
+    }
+});
+
+/**
+ * PUT /admin/settings/apk-slot/:slot/version
+ * Body: { version: string } — update the version label WITHOUT re-uploading
+ * the binary (≤32 chars; empty string clears the label).
+ */
+protectedRouter.put("/settings/apk-slot/:slot/version", requirePermission('manage_settings'), async (req: AuthenticatedAdminRequest, res) => {
+    try {
+        const slot = String(req.params.slot || "").trim().toLowerCase();
+        if (!isValidApkSlot(slot)) {
+            return res.status(400).json({ success: false, error: "slot must be 'personal' or 'business'" });
+        }
+        const version = String(req.body?.version ?? "").trim().slice(0, 32);
+        await setSetting(`${slot}_apk_version`, version, `Version label for the ${slot} mobile app APK`);
+        res.json({ success: true, message: "APK version updated", data: { slot, apk_version: version } });
+    } catch (error: any) {
+        res.status(500).json({ success: false, error: error.message || "APK version update failed" });
+    }
+});
+
+/**
+ * DELETE /admin/settings/apk-slot/:slot — clear a slot (URL + version label);
+ * the site hides that APK button when the URL is empty.
+ */
+protectedRouter.delete("/settings/apk-slot/:slot", requirePermission('manage_settings'), async (req: AuthenticatedAdminRequest, res) => {
+    try {
+        const slot = String(req.params.slot || "").trim().toLowerCase();
+        if (!isValidApkSlot(slot)) {
+            return res.status(400).json({ success: false, error: "slot must be 'personal' or 'business'" });
+        }
+        await setSetting(`${slot}_apk_url`, "", `Direct APK download URL for the ${slot} mobile app (marketing site)`);
+        await setSetting(`${slot}_apk_version`, "", `Version label for the ${slot} mobile app APK`);
+        try {
+            logAuditEvent({
+                userId: (req.admin as any)?.adminId,
+                action: 'apk_slot_clear',
+                entityType: 'apk_slot',
+                entityId: slot,
+                newValues: { slot },
+            }).catch(() => {});
+        } catch { /* */ }
+        res.json({ success: true, message: "APK removed" });
+    } catch (error: any) {
+        res.status(500).json({ success: false, error: error.message || "APK removal failed" });
+    }
+});
+
+// ============================================================================
 // Broadcast push / email notifications
 // ============================================================================
 
@@ -5220,12 +6063,36 @@ protectedRouter.post("/broadcast", requirePermission('manage_settings'), async (
         })();
 
         let pushesSent = 0;
+        let webPushesSent = 0;
+        let pushError: string | null = null;
         if (wantsPush) {
             try {
-                const pushResult = await sendPushToAll({ title: subject, body: message, androidChannelId: 'general-v2' }, 'broadcast');
+                // general-v3 is the notification channel the app actually
+                // registers; general-v2 was dropped from the app builds.
+                const pushResult = await sendPushToAll({ title: subject, body: message, androidChannelId: 'general-v3' }, 'broadcast');
                 pushesSent = pushResult.sent;
             } catch (pushErr: any) {
+                pushError = pushErr?.message || String(pushErr);
                 console.warn('Broadcast push failed:', pushErr?.message);
+            }
+            try {
+                // WEB PUSH LEG (2026-11-11): web browsers register VAPID
+                // subscriptions in web_push_subscriptions — a SEPARATE
+                // registry from FCM device tokens. Broadcasts used to target
+                // only FCM, so web users never received admin notifications
+                // even when FCM was healthy.
+                const webTargets = (await query(`SELECT DISTINCT user_id FROM web_push_subscriptions`)).rows
+                    .map((r: any) => String(r.user_id));
+                if (webTargets.length > 0) {
+                    const webRes = await sendWebPushToUsers(
+                        webTargets,
+                        { type: 'broadcast', title: subject, body: message },
+                        { TTL: 3600, urgency: 'high' },
+                    );
+                    webPushesSent = webRes?.sent ?? 0;
+                }
+            } catch (webErr: any) {
+                console.warn('Broadcast web-push failed:', webErr?.message);
             }
         }
 
@@ -5233,7 +6100,7 @@ protectedRouter.post("/broadcast", requirePermission('manage_settings'), async (
 
         res.json({
             success: true,
-            data: { recipients: users.length, emails_sent: emailsSent, pushes_sent: pushesSent, channels },
+            data: { recipients: users.length, emails_sent: emailsSent, pushes_sent: pushesSent, web_pushes_sent: webPushesSent, push_error: pushError, channels },
             message: `Broadcast queued to ${users.length} users`,
         });
     } catch (error: any) {

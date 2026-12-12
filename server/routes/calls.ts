@@ -9,7 +9,7 @@ import { sendEmail, generateCallInvitationEmailHtml } from "../services/email";
 import { postCallLogMessage, CALL_LOG_FINAL_STATUSES } from "../lib/call-log";
 import { resolveSpeakerNames } from "../lib/speaker-names";
 import { liveStageForCallRoom } from "../lib/live-stage";
-import { pushIncomingCall, pushMissedCall, acknowledgeCallPush } from "../lib/call-push";
+import { pushIncomingCall, pushMissedCall, pushCallCancelled, acknowledgeCallPush } from "../lib/call-push";
 import { roomManager } from "../lib/roomManager";
 import { resolveRecordingMediaUrl } from "../lib/storage";
 import crypto from "crypto";
@@ -528,7 +528,7 @@ export const getCallByCode: RequestHandler = async (
     const { code } = req.params;
     const businessId = req.user?.businessId;
 
-    const result = await query(
+    let result = await query(
       `SELECT id, business_id as "businessId", type, status, started_at as "startedAt", 
               ended_at as "endedAt", created_by as "createdById", host_id as "hostId",
               co_host_id as "coHostId", call_code as "callCode", password, is_group_call as "isGroupCall",
@@ -537,6 +537,24 @@ export const getCallByCode: RequestHandler = async (
        FROM calls WHERE call_code = $1 AND business_id IS NOT DISTINCT FROM $2`,
       [code, businessId],
     );
+
+    // CROSS-APP PICKUP FIX (mirrors joinCall/getCallById): the callee's
+    // session may be scoped to the other side of a personal/business call.
+    if (result.rows.length === 0) {
+      result = await query(
+        `SELECT id, business_id as "businessId", type, status, started_at as "startedAt", 
+              ended_at as "endedAt", created_by as "createdById", host_id as "hostId",
+              co_host_id as "coHostId", call_code as "callCode", password, is_group_call as "isGroupCall",
+              waiting_room_enabled as "waitingRoomEnabled", recording_enabled as "recordingEnabled",
+              created_at as "createdAt", updated_at as "updatedAt"
+         FROM calls WHERE call_code = $1 AND (
+           type = 'live'
+           OR business_id IS NULL
+           OR EXISTS (SELECT 1 FROM call_participants cp WHERE cp.call_id = calls.id AND cp.user_id = $2)
+         ) LIMIT 1`,
+        [code, req.user?.userId],
+      );
+    }
 
     if (result.rows.length === 0) {
       return res.status(404).json({
@@ -617,6 +635,21 @@ export const getCallById: RequestHandler = async (
       : { rows: [] as any[] };
     if (result.rows.length === 0) {
       result = await query(`${baseSelect} WHERE call_code = $1 AND business_id IS NOT DISTINCT FROM $2`, [id, businessId]);
+    }
+
+    // CROSS-APP PICKUP FIX (mirrors joinCall): personal app answering a
+    // business-created call or business app answering a personal call used to
+    // hit a phantom 404 here before the room ever opened.
+    if (result.rows.length === 0) {
+      const lookupCol = UUID_RE.test(id) ? "id" : "call_code";
+      result = await query(
+        `${baseSelect} WHERE calls.${lookupCol} = $1 AND (
+           type = 'live'
+           OR business_id IS NULL
+           OR EXISTS (SELECT 1 FROM call_participants cp WHERE cp.call_id = calls.id AND cp.user_id = $2)
+         ) LIMIT 1`,
+        [id, req.user?.userId],
+      );
     }
 
     if (result.rows.length === 0) {
@@ -966,10 +999,22 @@ export const joinCall: RequestHandler = async (
     // so fall back to an unscoped lookup restricted to type='live'.
     let liveRoomFallback: { id: string } | undefined;
     if (!actualId) {
+      // CROSS-APP PICKUP FIX: personal-origin calls carry business_id NULL and
+      // business-origin calls carry a workspace id. A callee whose session is
+      // scoped to the OTHER side (personal app answering a business-created
+      // call, business app answering a personal call, web answering either)
+      // failed both scoped lookups and got a phantom 404 "Call not found" at
+      // the exact moment they tapped Accept. Fall back to an unscoped read for
+      // live rooms, personal-origin (business_id NULL) calls, or rows where
+      // the requesting user is already a participant.
       const lookupCol = isValidUUID(id) ? "id" : "call_code";
       const fb = await query(
-        `SELECT id FROM calls WHERE ${lookupCol} = $1 AND type = 'live' LIMIT 1`,
-        [id],
+        `SELECT c.id FROM calls c WHERE c.${lookupCol} = $1 AND (
+           c.type = 'live'
+           OR c.business_id IS NULL
+           OR EXISTS (SELECT 1 FROM call_participants cp WHERE cp.call_id = c.id AND cp.user_id = $2)
+         ) LIMIT 1`,
+        [id, userId],
       );
       if (fb.rows.length > 0) {
         liveRoomFallback = fb.rows[0];
@@ -991,8 +1036,8 @@ export const joinCall: RequestHandler = async (
     // rejected here with a phantom 404.
     const validationResult = await query(
       `SELECT id, password, status, started_at, ended_at, waiting_room_enabled, max_participants, host_id, co_host_id, created_by
-       FROM calls WHERE ${lookupCol} = $1 AND (business_id IS NOT DISTINCT FROM $2 OR type = 'live')`,
-      [id, businessId],
+       FROM calls WHERE ${lookupCol} = $1 AND (business_id IS NOT DISTINCT FROM $2 OR type = 'live' OR business_id IS NULL OR EXISTS (SELECT 1 FROM call_participants cp WHERE cp.call_id = calls.id AND cp.user_id = $3))`,
+      [id, businessId, userId],
     );
     const callState = validationResult.rows[0];
     // Race guard: the row was found by the first lookup but vanished before
@@ -1091,8 +1136,8 @@ export const joinCall: RequestHandler = async (
               waiting_room_enabled as "waitingRoomEnabled", recording_enabled as "recordingEnabled",
               max_participants as "maxParticipants",
               created_at as "createdAt", updated_at as "updatedAt"
-       FROM calls WHERE id = $1 AND (business_id IS NOT DISTINCT FROM $2 OR type = 'live')`,
-      [actualId, businessId],
+       FROM calls WHERE id = $1 AND (business_id IS NOT DISTINCT FROM $2 OR type = 'live' OR business_id IS NULL OR EXISTS (SELECT 1 FROM call_participants cp WHERE cp.call_id = calls.id AND cp.user_id = $3))`,
+      [actualId, businessId, userId],
     );
     if (callResult.rows.length === 0) {
       return res.status(404).json({
@@ -1166,16 +1211,58 @@ export const joinCall: RequestHandler = async (
       // REST (push tap -> accept) must also stop the caller's ringback.
       // Mirror the socket call:accept broadcast to the creator's personal
       // room; the client handler is idempotent (stops ringing when the id
-      // matches the outbound call).
+      // matches the outbound call). callCode rides along so clients can
+      // match the accept to the code they dialled (same payload the socket
+      // call:accept emits).
       const creatorId = callState.created_by || callState.host_id;
       if (creatorId && creatorId !== userId) {
         io.to(`user:${creatorId}`).emit("call:accepted", {
           callId: actualId,
           call_id: actualId,
+          callCode: call.callCode || null,
           userId,
           status: effectiveStatus,
         });
       }
+
+      // -------------------------------------------------------------------
+      // STOP THE RING EVERYWHERE (REST mirror of the socket call:accept
+      // stop-ring block). One device answered -> every OTHER participant
+      // still ringing must dismiss their ringing UI + notification NOW.
+      // The creator just received call:accepted above (their ringback stops
+      // off that); everyone else gets call:ring-stopped in their personal
+      // user room plus the SILENT pushCallCancelled for backgrounded/locked
+      // devices whose socket is dead. No socket exists on this REST path, so
+      // the joiner's own user room is skipped entirely (equivalent of the
+      // socket path's socket.to exclusion).
+      // -------------------------------------------------------------------
+      try {
+        const othersRes = await query(
+          `SELECT DISTINCT user_id FROM call_participants WHERE call_id = $1 AND user_id <> $2`,
+          [actualId, userId],
+        );
+        const otherIds: string[] = othersRes.rows.map((r: any) => String(r.user_id)).filter(Boolean);
+        const stopRingEvent = { callId: actualId, callCode: call.callCode || null, acceptedBy: userId };
+        for (const pid of otherIds) {
+          if (pid !== creatorId) {
+            io.to(`user:${pid}`).emit("call:ring-stopped", stopRingEvent);
+          }
+        }
+        const pushTargets = otherIds.filter((pid) => pid !== creatorId);
+        if (pushTargets.length) {
+          pushCallCancelled(pushTargets, {
+            callId: actualId,
+            callerId: userId,
+            reason: "answered_elsewhere",
+          });
+        }
+        // The joiner's OWN backgrounded devices also dismiss silently (no
+        // callerId here so the helper's self-filter does not drop the send).
+        pushCallCancelled([userId], {
+          callId: actualId,
+          reason: "answered_elsewhere",
+        });
+      } catch { /* ring-stop is best-effort */ }
     }
 
     const response: ApiResponse<any> = {
@@ -1336,6 +1423,22 @@ export const rejectCallRest: RequestHandler = async (
       if (creatorId && creatorId !== userId) {
         io.to(`user:${creatorId}`).emit("call:rejected", { callId, userId });
       }
+      // REST mirror of the socket call:reject ring-stop: the DECLINING
+      // account's other devices (and any of its backgrounded devices) must
+      // dismiss their ring immediately instead of waiting for the 45s
+      // auto-dismiss. The background isolate that calls this endpoint has no
+      // live socket, so io.to(user:<id>) reaches every socket of the account
+      // (the socket path's socket.to exclusion is not available here) and the
+      // silent pushCallCancelled covers devices whose socket is dead.
+      io.to(`user:${userId}`).emit("call:ring-stopped", {
+        callId,
+        callCode: preReject?.call_code ?? null,
+        rejectedBy: userId,
+      });
+      pushCallCancelled([userId], {
+        callId,
+        reason: "answered_elsewhere",
+      });
     }
 
     res.json({ success: true, data: { callId, rejected: true } });
@@ -1408,6 +1511,23 @@ export const leaveCall: RequestHandler = async (
     }
 
     if (!actualId) {
+      // CROSS-APP PICKUP FIX: reject must also resolve for a callee scoped to
+      // the other side (personal↔business), otherwise declining a call fails
+      // with 404 and the other devices keep ringing until timeout.
+      const lookupCol = isValidUUID(id) ? "id" : "call_code";
+      const fb = await query(
+        `SELECT c.id FROM calls c WHERE c.${lookupCol} = $1 AND (
+           c.business_id IS NULL
+           OR EXISTS (SELECT 1 FROM call_participants cp WHERE cp.call_id = c.id AND cp.user_id = $2)
+         ) LIMIT 1`,
+        [id, userId],
+      );
+      if (fb.rows.length > 0) {
+        actualId = fb.rows[0].id;
+      }
+    }
+
+    if (!actualId) {
       return res.status(404).json({
         success: false,
         error: "Call not found",
@@ -1428,8 +1548,8 @@ export const leaveCall: RequestHandler = async (
               conversation_id as "conversationId", duration_started_at as "durationStartedAt",
               waiting_room_enabled as "waitingRoomEnabled", recording_enabled as "recordingEnabled",
               created_at as "createdAt", updated_at as "updatedAt"
-       FROM calls WHERE id = $1 AND business_id IS NOT DISTINCT FROM $2`,
-      [actualId, businessId],
+       FROM calls WHERE id = $1 AND (business_id IS NOT DISTINCT FROM $2 OR business_id IS NULL OR EXISTS (SELECT 1 FROM call_participants cp WHERE cp.call_id = calls.id AND cp.user_id = $3))`,
+      [actualId, businessId, userId],
     );
     if (callResult.rows.length === 0) {
       // Call deleted between the participant update and this lookup

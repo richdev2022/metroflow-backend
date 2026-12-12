@@ -68,11 +68,24 @@ function randomReference(prefix: string): string {
     return `${prefix}-${Date.now()}-${Math.floor(Math.random() * 100000)}`;
 }
 
-/** Resolve an owned wallet (business wallet of this business, or personal wallet of this user). */
-async function getOwnedWallet(walletId: string, businessId: string, userId: string) {
+/**
+ * Resolve a wallet the CALLER may spend from — strictly per-user on the
+ * Personal app: their own personal wallet (user_id, business_id NULL) or the
+ * business wallet of a business THEY OWN (businesses.owner_id = caller).
+ * Invited team members carry the inviter's business_id in their session, so
+ * the old (business_id = $2 OR ...) check let them attach the INVITER's
+ * business wallet to their private vaults — business money leaking into
+ * personal features. Owner-only from now on.
+ */
+async function getOwnedWallet(walletId: string, businessId: string | null, userId: string) {
     const res = await query(
-        `SELECT * FROM wallets WHERE id = $1 AND (business_id = $2 OR (user_id = $3 AND business_id IS NULL))`,
-        [walletId, businessId, userId]
+        `SELECT * FROM wallets WHERE id = $1 AND (
+            (user_id = $2 AND business_id IS NULL)
+            OR (business_id = $3 AND EXISTS (
+                SELECT 1 FROM businesses b WHERE b.id = $3 AND b.owner_id = $2
+            ))
+         )`,
+        [walletId, userId, businessId]
     );
     return res.rows[0] || null;
 }
@@ -119,23 +132,29 @@ async function recordTransaction(opts: {
  */
 router.get("/vaults", authenticateToken, checkSubscriptionStatus, async (req: AuthenticatedRequest, res) => {
     try {
-        const { userId, businessId } = req.user!;
+        const { userId } = req.user!;
+        // STRICTLY PER-USER: savings vaults are a Personal feature — never
+        // scope by session business_id. Invited team members carry the
+        // inviter's business_id in their token; the old
+        // `OR v.business_id = $2` clause showed them every vault the business
+        // had created. The owner keeps full visibility of their own vaults
+        // (every insert stamps user_id), nobody else ever does.
         const vaults = await query(
             `SELECT v.*, w.currency AS auto_save_wallet_currency,
                     COALESCE((SELECT COUNT(*)::int FROM savings_transactions t WHERE t.vault_id = v.id AND t.type IN ('deposit', 'auto_save')), 0) AS deposit_count
              FROM savings_vaults v
              LEFT JOIN wallets w ON w.id = v.auto_save_wallet_id
-             WHERE v.user_id = $1 OR v.business_id = $2
+             WHERE v.user_id = $1
              ORDER BY v.created_at DESC
              LIMIT 100`,
-            [userId, businessId]
+            [userId]
         );
         const stats = await query(
             `SELECT COUNT(*)::int AS total_vaults,
                     COALESCE(SUM(balance), 0) AS total_saved,
                     COALESCE(SUM(CASE WHEN auto_save_enabled AND status = 'active' THEN 1 ELSE 0 END), 0)::int AS active_auto_saves
-             FROM savings_vaults WHERE user_id = $1 OR business_id = $2`,
-            [userId, businessId]
+             FROM savings_vaults WHERE user_id = $1`,
+            [userId]
         );
         res.json({ success: true, vaults: vaults.rows, stats: stats.rows[0] });
     } catch (error) {
@@ -148,7 +167,7 @@ router.get("/vaults", authenticateToken, checkSubscriptionStatus, async (req: Au
  * @openapi
  * /savings/vaults:
  *   post:
- *     summary: Create a savings vault (plan-gated)
+ *     summary: Create a savings vault (Personal app — no plan gating)
  *     tags: [Savings]
  *     security:
  *       - bearerAuth: []
@@ -182,8 +201,6 @@ router.get("/vaults", authenticateToken, checkSubscriptionStatus, async (req: Au
  *     responses:
  *       200:
  *         description: Vault created
- *       403:
- *         description: Savings disabled or vault limit reached on the current plan (PLAN_UPGRADE_REQUIRED)
  */
 router.post("/vaults", authenticateToken, checkSubscriptionStatus, async (req: AuthenticatedRequest, res) => {
     try {
@@ -197,29 +214,11 @@ router.post("/vaults", authenticateToken, checkSubscriptionStatus, async (req: A
         if (!vaultName) return res.status(400).json({ success: false, error: "Give your vault a name" });
         if (vaultName.length > 120) return res.status(400).json({ success: false, error: "Vault name is too long" });
 
-        // ---- Plan gating ----
-        const plan = await getPlanConfig(businessId);
-        if (plan && !plan.is_personal && plan.savings_enabled === false) {
-            return res.status(403).json({
-                success: false,
-                error: "Savings vaults are not available on your current plan. Kindly upgrade your plan.",
-                code: "PLAN_UPGRADE_REQUIRED",
-            });
-        }
-        if (plan && !plan.is_personal && plan?.max_savings_vaults != null && plan.max_savings_vaults < 999999) {
-            const countRes = await query(
-                `SELECT COUNT(*)::int AS c FROM savings_vaults
-                 WHERE business_id = $1 AND status IN ('active', 'paused')`,
-                [businessId]
-            );
-            if (countRes.rows[0].c >= plan.max_savings_vaults) {
-                return res.status(403).json({
-                    success: false,
-                    error: `Your plan allows up to ${plan.max_savings_vaults} savings vault(s). Kindly upgrade your plan for more vaults.`,
-                    code: "PLAN_UPGRADE_REQUIRED",
-                });
-            }
-        }
+        // NO PLAN GATING — owner directive: the Personal app is free to use
+        // and every feature is accessible with NO restriction based on plan.
+        // The old max_savings_vaults check hit invited members too (their
+        // session businessId points at the inviter's plan) and produced the
+        // "can't create more than one savings vault — upgrade plan" report.
 
         // ---- Optional auto-save config ----
         const autoSave = auto_save_enabled === true;
@@ -283,24 +282,93 @@ router.post("/vaults", authenticateToken, checkSubscriptionStatus, async (req: A
 router.get("/vaults/:id", authenticateToken, checkSubscriptionStatus, async (req: AuthenticatedRequest, res) => {
     try {
         const { id } = req.params;
-        const { userId, businessId } = req.user!;
+        const { userId } = req.user!;
         const vaultRes = await query(
             `SELECT v.*, w.currency AS auto_save_wallet_currency
              FROM savings_vaults v LEFT JOIN wallets w ON w.id = v.auto_save_wallet_id
-             WHERE v.id = $1 AND (v.user_id = $2 OR v.business_id = $3)`,
-            [id, userId, businessId]
+             WHERE v.id = $1 AND v.user_id = $2`,
+            [id, userId]
         );
         const vault = vaultRes.rows[0];
         if (!vault) return res.status(404).json({ success: false, error: "Vault not found" });
 
+        // CLEAN ACTIVITY LEDGER: newest-first, explicit projection (type,
+        // amount, fee, balance_after, reference, note, created_at) so web +
+        // mobile render transaction history without leaking internal columns.
+        // Every money path writes a row here: deposits (~deposit endpoint),
+        // early-break withdrawals WITH the fee on the same row (fee column),
+        // and auto-save pulls — there are no admin balance-adjustment paths.
         const history = await query(
-            `SELECT * FROM savings_transactions WHERE vault_id = $1 ORDER BY created_at DESC LIMIT 100`,
+            `SELECT id, type, amount, fee, balance_after, wallet_id, reference, status, note, created_at
+             FROM savings_transactions WHERE vault_id = $1
+             ORDER BY created_at DESC
+             LIMIT 100`,
             [id]
         );
         res.json({ success: true, vault, transactions: history.rows });
     } catch (error) {
         console.error("Vault detail error:", error);
         res.status(500).json({ success: false, error: "Failed to load vault" });
+    }
+});
+
+/**
+ * @openapi
+ * /savings/vaults/{id}/transactions:
+ *   get:
+ *     summary: Paginated transaction history for a vault (newest first)
+ *     tags: [Savings]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: string, format: uuid }
+ *       - in: query
+ *         name: limit
+ *         schema: { type: integer, default: 50, maximum: 200 }
+ *       - in: query
+ *         name: offset
+ *         schema: { type: integer, default: 0 }
+ *     responses:
+ *       200:
+ *         description: Vault transactions page + total count
+ *       404:
+ *         description: Vault not found
+ */
+router.get("/vaults/:id/transactions", authenticateToken, checkSubscriptionStatus, async (req: AuthenticatedRequest, res) => {
+    try {
+        const { id } = req.params;
+        const { userId, businessId } = req.user!;
+        const vaultRes = await query(
+            `SELECT id FROM savings_vaults WHERE id = $1 AND user_id = $2`,
+            [id, userId]
+        );
+        if (!vaultRes.rows[0]) return res.status(404).json({ success: false, error: "Vault not found" });
+
+        const lim = Math.min(Math.max(parseInt(String((req.query as any).limit)) || 50, 1), 200);
+        const off = Math.max(parseInt(String((req.query as any).offset)) || 0, 0);
+
+        const countRes = await query(
+            `SELECT COUNT(*)::int AS total FROM savings_transactions WHERE vault_id = $1`,
+            [id]
+        );
+        const rows = await query(
+            `SELECT id, type, amount, fee, balance_after, wallet_id, reference, status, note, created_at
+             FROM savings_transactions WHERE vault_id = $1
+             ORDER BY created_at DESC
+             LIMIT $2 OFFSET $3`,
+            [id, lim, off]
+        );
+        res.json({
+            success: true,
+            transactions: rows.rows,
+            pagination: { total: countRes.rows[0]?.total || 0, limit: lim, offset: off },
+        });
+    } catch (error) {
+        console.error("Vault transactions error:", error);
+        res.status(500).json({ success: false, error: "Failed to load vault transactions" });
     }
 });
 
@@ -342,8 +410,8 @@ router.put("/vaults/:id", authenticateToken, checkSubscriptionStatus, async (req
         const { id } = req.params;
         const { userId, businessId } = req.user!;
         const vaultRes = await query(
-            `SELECT * FROM savings_vaults WHERE id = $1 AND (user_id = $2 OR business_id = $3)`,
-            [id, userId, businessId]
+            `SELECT * FROM savings_vaults WHERE id = $1 AND user_id = $2`,
+            [id, userId]
         );
         const vault = vaultRes.rows[0];
         if (!vault) return res.status(404).json({ success: false, error: "Vault not found" });
@@ -434,8 +502,8 @@ router.delete("/vaults/:id", authenticateToken, checkSubscriptionStatus, async (
         const { id } = req.params;
         const { userId, businessId } = req.user!;
         const vaultRes = await query(
-            `SELECT balance FROM savings_vaults WHERE id = $1 AND (user_id = $2 OR business_id = $3)`,
-            [id, userId, businessId]
+            `SELECT balance FROM savings_vaults WHERE id = $1 AND user_id = $2`,
+            [id, userId]
         );
         const vault = vaultRes.rows[0];
         if (!vault) return res.status(404).json({ success: false, error: "Vault not found" });
@@ -492,8 +560,8 @@ router.post("/vaults/:id/deposit", authenticateToken, requirePersonalKyc(), chec
         }
 
         const vaultRes = await query(
-            `SELECT * FROM savings_vaults WHERE id = $1 AND (user_id = $2 OR business_id = $3)`,
-            [id, userId, businessId]
+            `SELECT * FROM savings_vaults WHERE id = $1 AND user_id = $2`,
+            [id, userId]
         );
         const vault = vaultRes.rows[0];
         if (!vault) return res.status(404).json({ success: false, error: "Vault not found" });
@@ -604,8 +672,8 @@ router.post("/vaults/:id/withdraw", authenticateToken, requirePersonalKyc(), che
         }
 
         const vaultRes = await query(
-            `SELECT * FROM savings_vaults WHERE id = $1 AND (user_id = $2 OR business_id = $3)`,
-            [id, userId, businessId]
+            `SELECT * FROM savings_vaults WHERE id = $1 AND user_id = $2`,
+            [id, userId]
         );
         const vault = vaultRes.rows[0];
         if (!vault) return res.status(404).json({ success: false, error: "Vault not found" });
@@ -804,5 +872,93 @@ export async function processDueAutoSaves(limit = 50): Promise<{ processed: numb
 
     return { processed: dueRes.rows.length, succeeded, failed };
 }
+
+// ---------------------------------------------------------------------------
+// GOAL CHEERS — friends cheer a goal vault (shareable goal pages). One cheer
+// per user per vault: re-cheering updates the message. The vault owner gets
+// an in-app + realtime notification whenever someone else cheers.
+// ---------------------------------------------------------------------------
+
+router.post("/vaults/:id/cheer", authenticateToken, checkSubscriptionStatus, async (req: AuthenticatedRequest, res) => {
+    try {
+        const userId = req.user!.userId;
+        const vaultRes = await query(
+            `SELECT id, user_id, name FROM savings_vaults WHERE id = $1 LIMIT 1`,
+            [req.params.id]
+        );
+        const vault = vaultRes.rows[0];
+        if (!vault) return res.status(404).json({ success: false, error: "Vault not found" });
+
+        const message = String(req.body?.message || "").trim().slice(0, 140) || null;
+
+        // Upsert: UNIQUE (vault_id, user_id) — re-cheering refreshes the message.
+        const up = await query(
+            `INSERT INTO goal_cheers (vault_id, user_id, message)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (vault_id, user_id)
+             DO UPDATE SET message = $3, created_at = CURRENT_TIMESTAMP
+             RETURNING *`,
+            [vault.id, userId, message]
+        );
+        const cheer = up.rows[0];
+
+        const totalRes = await query(
+            `SELECT COUNT(*)::int AS n FROM goal_cheers WHERE vault_id = $1`,
+            [vault.id]
+        );
+        const total = totalRes.rows[0]?.n || 0;
+
+        // Notify the vault owner (cheerer ≠ owner) — best effort.
+        if (vault.user_id && vault.user_id !== userId) {
+            try {
+                const me = await query(`SELECT name FROM users WHERE id = $1`, [userId]);
+                const cheererName = me.rows[0]?.name || "Someone";
+                await createNotification({
+                    businessId: (req.user!.businessId ?? "") as string,
+                    userId: vault.user_id,
+                    type: "goal_cheer",
+                    title: "Goal cheer",
+                    message: `${cheererName} cheered your goal "${String(vault.name).slice(0, 60)}"${message ? `: “${message.slice(0, 60)}”` : ""}`,
+                    actionUrl: "/savings",
+                    actionType: "view_vault",
+                    metadata: { vaultId: vault.id, cheerId: cheer.id, total },
+                    expiresInHours: 168,
+                });
+            } catch { /* best-effort */ }
+        }
+
+        res.json({ success: true, cheer, total });
+    } catch (error) {
+        console.error("Vault cheer error:", error);
+        res.status(500).json({ success: false, error: "Failed to cheer this goal" });
+    }
+});
+
+router.get("/vaults/:id/cheers", authenticateToken, checkSubscriptionStatus, async (req: AuthenticatedRequest, res) => {
+    try {
+        const vaultRes = await query(`SELECT id FROM savings_vaults WHERE id = $1 LIMIT 1`, [req.params.id]);
+        if (!vaultRes.rows.length) return res.status(404).json({ success: false, error: "Vault not found" });
+
+        const cheers = await query(
+            `SELECT c.user_id, c.message, c.created_at,
+                    u.name AS display_name, u.avatar_url
+               FROM goal_cheers c
+               JOIN users u ON u.id = c.user_id
+              WHERE c.vault_id = $1
+              ORDER BY c.created_at DESC
+              LIMIT 100`,
+            [req.params.id]
+        );
+        const totalRes = await query(
+            `SELECT COUNT(*)::int AS n FROM goal_cheers WHERE vault_id = $1`,
+            [req.params.id]
+        );
+
+        res.json({ success: true, cheers: cheers.rows, total: totalRes.rows[0]?.n || 0 });
+    } catch (error) {
+        console.error("Vault cheers list error:", error);
+        res.status(500).json({ success: false, error: "Failed to load cheers" });
+    }
+});
 
 export default router;

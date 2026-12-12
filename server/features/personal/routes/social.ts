@@ -6,10 +6,12 @@ import {
   verifyTransactionPin, assertPersonalService, genRef, requirePersonalKyc, isPersonalKycVerified,
 } from "../personal-utils";
 import { calculateFee, creditRevenueWallet } from "../../../services/fees";
-import { uploadMediaBuffer } from "../../../services/media-upload";
+import { uploadMediaBuffer, resolveAbsoluteUrl } from "../../../services/media-upload";
 import { extractVideoPosterFrame } from "../../../services/video-thumbnail";
 import { upload, uploadAudio } from "../../../middleware/upload";
+import musicRoutes from "../social-music";
 import { createNotification } from "../../../services/notifications";
+import { sendPushToUsers } from "../../../services/push";
 import { friendshipMap } from "../../../routes/friends";
 import { getSetting } from "../../../services/app-config";
 import { getBadgeCriteria } from "../../../services/verification-criteria";
@@ -51,7 +53,29 @@ import { getBadgeCriteria } from "../../../services/verification-criteria";
 
 const router = express.Router();
 
+// Real, full-length licensed music catalog (Audius proxy — afrobeats,
+// hip-hop, pop, R&B) for the composers' music picker.
+router.use("/music", musicRoutes);
+
 const REACTION_TYPES = new Set(["like", "love", "haha", "wow", "sad", "angry"]);
+
+// ---------------------------------------------------------------------------
+// URL absolutizer for media the API stores (voice-note comments, media_url
+// rows). Stored values may be: a full https URL, a root-relative path
+// ("/uploads/x.m4a", "/files/<r2-key>") or a bare R2 object key. Everything
+// leaves here as a FULL https URL — root-relative audio_url values are why
+// web rendered "Voice note unavailable" and mobile playback failed. Reuses
+// resolveAbsoluteUrl (services/media-upload.ts) + mirrors the /files/<key>
+// normalization uploadMediaBuffer applies to bare R2 keys.
+// ---------------------------------------------------------------------------
+const absoluteMediaUrl = (u: string | null | undefined): string | null => {
+  const s = String(u ?? "").trim();
+  if (!s) return null;
+  if (/^https?:\/\//i.test(s)) return s;
+  if (/^uploads\//i.test(s)) return resolveAbsoluteUrl(`/uploads/${s.slice("uploads/".length)}`);
+  if (s.startsWith("/")) return resolveAbsoluteUrl(s);
+  return resolveAbsoluteUrl(`/files/${s}`);
+};
 
 // ---------------------------------------------------------------------------
 // Boost pricing engine (system_settings-driven; admin manages everything)
@@ -142,49 +166,141 @@ export async function getActiveBoostMap(targetType: "post" | "listing", ids: str
   return map;
 }
 
-/**
- * FEED RANKING ALGORITHM (organic + paid + personalized):
- *   score = engagement_score × recency_decay × personalization + boost_priority
- *   engagement_score = likes×1 + comments×3 + shares×5 (+ reaction weight)
- *   recency_decay    = 100 / (hours_since_post + 2)
- *   personalization  = author affinity (viewer's recent interactions) ×
- *                      follow bonus × rich-media bonus — the "niche engine":
- *                      the more a viewer engages with an author or format,
- *                      the more of that niche the feed serves (Facebook-style).
- *   boost_priority   = 1000 × remaining_reach_ratio  (paid placement dominates
- *                      until its estimated reach is served, then decays)
- * A light diversity pass demotes runs of 3+ posts from the same author.
- */
+/* ===========================================================================
+ * FEED RANKING ALGORITHM v2 — TikTok-style hybrid scorer
+ * ===========================================================================
+ * The feed window (a chronological page of posts) is re-ranked by this scorer.
+ * It is DETERMINISTIC given the same inputs — infinite scroll pages never
+ * shuffle underneath the client — and every per-user/per-post lookup is
+ * batched upstream (no N+1 inside the loop).
+ *
+ *   E  engagement   = likes×1 + comments×2.5 + shares×5 + views×0.02
+ *   rec recency     = 100 / (hours_since_post + 2)                (proven decay)
+ *   vel velocity    = log10(1 + E) / (1 + hours)                  (engagement
+ *                     per hour since creation, log-scaled so an old viral
+ *                     post keeps flowing but its advantage decays linearly
+ *                     in time instead of compounding forever)
+ *   A  author       = (1 + 0.15 × min(4, viewer's 30d interactions with
+ *                     the author)) × (viewer follows author ? 1.2 : 1)
+ *   I  interest     = 1 + 0.45 × overlap/(overlap+3), where overlap =
+ *                     Σ over the post's hashtags of the viewer's 30-day
+ *                     engagement weight for that hashtag (reactions +
+ *                     comments + viewed-tag posts, batch-queried)
+ *   S  seen         = 1 | 0.35 (viewed once) | 0.2 (viewed 2+)
+ *                     — posts the user already viewed SINK but not to zero
+ *   F  fresh        = 1.15 when hours < 2 else 1                  (cold-start
+ *                     nudge so brand-new posts get impressions to learn from)
+ *   X  exploration  = deterministic per (user, post, 10-min window): posts
+ *                     from authors the viewer does NOT follow get a +30%
+ *                     bump with probability ~¼ (FNV-1a hash bucket). The
+ *                     time bucket is the session surrogate: stable within a
+ *                     pagination window and across rapid refreshes, but new
+ *                     candidates are explored as the session ages.
+ *   B  boost        = 1000 × remaining_reach_ratio + 100          (UNCHANGED —
+ *                     paid placement still dominates until its estimated
+ *                     reach is served, then decays)
+ *
+ *   organic = (E + 1)^0.75 × rec        (sub-linear engagement compression —
+ *                 the TikTok trick: a 100k-like post scores ~56× a 10-like
+ *                 post, not ~9000×, so today's fresh content can always
+ *                 out-run yesterday's viral monster; old viral posts decay
+ *                 out of the top in days instead of dominating forever)
+ *   score   = organic × A × I × S × F  +  60 × vel × A  +  X  +  B
+ *
+ *   sort: score DESC → created_at DESC → id ASC   (fully deterministic
+ *   tie-break so equal-score posts never reorder between requests)
+ *   then a diversity pass enforces ≤2 consecutive posts by the same author
+ *   (violators are held back one slot instead of being dropped).
+ * =========================================================================== */
+
+/** FNV-1a 32-bit string hash — tiny, stable, dependency-free. */
+function fnv1a(input: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+export interface FeedRankContext {
+  /** Authenticated viewer — seeds the exploration hash. */
+  userId?: string;
+  /** authorId → 30-day interaction count (reactions + comments). */
+  affinity?: Map<string, number>;
+  /** Authors the viewer follows. */
+  followed?: Set<string>;
+  /** tag → 30-day engagement weight from this viewer's history. */
+  tagAffinity?: Map<string, number>;
+  /** postId → times this viewer already viewed the post. */
+  viewedCounts?: Map<string, number>;
+  /** Pagination-window seed (cursor) — exploration stays stable per window. */
+  explorationSeed?: string;
+}
+
+const EXPLORATION_WINDOW_MS = 10 * 60 * 1000; // 10-minute "session" bucket
+
 function rankFeed(
   rows: any[],
   boosts: Map<string, any>,
-  ctx?: { affinity?: Map<string, number>; followed?: Set<string> },
+  ctx?: FeedRankContext,
 ): any[] {
   const now = Date.now();
   const affinity = ctx?.affinity;
   const followed = ctx?.followed;
+  const tagAffinity = ctx?.tagAffinity;
+  const viewedCounts = ctx?.viewedCounts;
+  const hasInterestSignal = !!tagAffinity && tagAffinity.size > 0;
+  // One shared exploration bucket per request — stable within the window.
+  const explorationBucket = Math.floor(now / EXPLORATION_WINDOW_MS);
+
   const scored = rows.map((row) => {
-    const hours = Math.max(0, (now - new Date(row.created_at).getTime()) / 3600000);
+    const createdMs = new Date(row.created_at).getTime();
+    const hours = Math.max(0, (now - createdMs) / 3600000);
     const likes = Number(row.like_count) || 0;
     const comments = Number(row.comment_count) || 0;
     const shares = Number(row.share_count) || 0;
-    const engagement = likes * 1 + comments * 3 + shares * 5;
-    let organic = (engagement + 1) * (100 / (hours + 2));
+    const views = Number(row.view_count) || 0;
+    const engagement = likes * 1 + comments * 2.5 + shares * 5 + views * 0.02;
+    const recency = 100 / (hours + 2);
+    // Sub-linear engagement compression: viral history can never permanently
+    // outweigh fresh content (see formula block above).
+    const organic = Math.pow(engagement + 1, 0.75) * recency;
 
-    // ---- Personalization (niche recognition) ----
+    // ---- Author affinity (the niche engine) ----
     const authorId = String(row.user_id ?? row.author?.id ?? "");
-    if (affinity && affinity.size) {
-      const hits = affinity.get(authorId) || 0;
-      if (hits > 0) {
-        // 1 interaction ×1.15 → 4+ interactions ×1.60 (saturating).
-        organic *= 1 + 0.15 * Math.min(4, hits);
-      }
-    }
-    if (followed?.has(authorId)) organic *= 1.2;
-    // Rich media earns a small organic edge (video > photo > text).
-    if (row.video_url) organic *= 1.15;
-    else if (row.image_url) organic *= 1.05;
+    const hits = affinity?.get(authorId) || 0;
+    const authorFactor = (1 + 0.15 * Math.min(4, hits)) * (followed?.has(authorId) ? 1.2 : 1);
 
+    // ---- Interest affinity: hashtag overlap with the viewer's history ----
+    let interestFactor = 1;
+    if (hasInterestSignal) {
+      const tags: string[] = Array.isArray(row.tags)
+        ? row.tags.map((t: any) => String(t || "").toLowerCase()).filter(Boolean)
+        : [];
+      let overlap = 0;
+      for (const tag of tags) overlap += tagAffinity!.get(tag) || 0;
+      if (overlap > 0) interestFactor = 1 + 0.45 * (overlap / (overlap + 3)); // saturates ≤1.45
+    }
+
+    // ---- Seen/viewed penalty (sink, not zero — rediscovery stays possible) --
+    const seenCount = viewedCounts?.get(String(row.id)) || 0;
+    const seenFactor = seenCount >= 2 ? 0.2 : seenCount === 1 ? 0.35 : 1;
+
+    // ---- Freshness nudge (cold-start exploration for brand-new posts) ----
+    const freshFactor = hours < 2 ? 1.15 : 1;
+
+    // ---- Engagement velocity (log-scaled, per hour since creation) ----
+    const velocityBonus = (60 * Math.log10(1 + engagement)) / (1 + hours) * authorFactor;
+
+    // ---- Deterministic exploration epsilon (non-followed authors) ----
+    let explorationBonus = 0;
+    if (!followed?.has(authorId) && ctx?.userId) {
+      const h = fnv1a(`${ctx.userId}:${ctx.explorationSeed || "root"}:${explorationBucket}:${row.id}`);
+      if (h % 4 === 0) explorationBonus = organic * 0.3;
+    }
+
+    // ---- Paid boost priority (UNCHANGED contract) ----
     const boost = boosts.get(row.id);
     let boostPriority = 0;
     if (boost) {
@@ -193,31 +309,58 @@ function rankFeed(
       const remaining = Math.max(0, 1 - served / planned);
       boostPriority = 1000 * remaining + 100; // floor keeps it above fresh organic
     }
-    return { ...row, _score: organic + boostPriority, _authorId: authorId, boost: boost ? { active: true, ends_at: boost.ends_at } : undefined };
+
+    const score =
+      organic * authorFactor * interestFactor * seenFactor * freshFactor +
+      velocityBonus +
+      explorationBonus +
+      boostPriority;
+
+    return {
+      ...row,
+      boost: boost ? { active: true, ends_at: boost.ends_at } : undefined,
+      _score: score,
+      _authorId: authorId,
+      _createdAtMs: createdMs,
+    };
   });
 
-  scored.sort((a, b) => b._score - a._score);
+  // Deterministic order: score DESC, then created_at DESC, then id ASC.
+  scored.sort((a, b) =>
+    b._score - a._score ||
+    b._createdAtMs - a._createdAtMs ||
+    String(a.id).localeCompare(String(b.id)),
+  );
 
-  // ---- Diversity pass: no 3-in-a-row from one author (demote the 3rd) ----
+  // ---- Diversity pass: at most 2 consecutive posts by the same author ----
+  // Violators are HELD BACK and re-emitted after a different author's post —
+  // nothing is dropped, and the pass is deterministic for a given input order.
   const out: any[] = [];
-  const recent = new Map<string, number>(); // authorId → index of their 2nd-most-recent appearance
+  const heldBack: any[] = [];
+  const runCount = (aid: string) => {
+    let n = 0;
+    for (let i = out.length - 1; i >= 0 && out[i]._authorId === aid; i--) n++;
+    return n;
+  };
   for (const item of scored) {
     const aid = item._authorId as string;
-    const lastIdx = recent.get(aid);
-    if (lastIdx !== undefined && out.length - lastIdx <= 1) {
-      // Author already occupies the previous slot — push one slot down if possible.
-      const nextDifferent = out.findIndex((x, i) => i > lastIdx && (x._authorId as string) !== aid);
-      if (nextDifferent !== -1) {
-        out.splice(nextDifferent, 0, item);
-        recent.set(aid, nextDifferent);
-        continue;
-      }
+    if (out.length > 0 && runCount(aid) >= 2) {
+      heldBack.push(item);
+      continue;
     }
     out.push(item);
-    recent.set(aid, out.length - 1);
+    // A held-back post becomes eligible again after any other author's post.
+    if (heldBack.length) {
+      for (let i = heldBack.length - 1; i >= 0; i--) {
+        if (runCount(heldBack[i]._authorId as string) < 2) {
+          out.push(heldBack.splice(i, 1)[0]);
+        }
+      }
+    }
   }
+  out.push(...heldBack);
 
-  return out.map(({ _score, _authorId, ...rest }) => rest);
+  return out.map(({ _score, _authorId, _createdAtMs, ...rest }) => rest);
 }
 
 // ---------------------------------------------------------------------------
@@ -270,7 +413,7 @@ async function loadRepostOfs(repostOfIds: string[]): Promise<Map<string, any>> {
   try {
     const rows = await query(
       `SELECT p.id, p.user_id, p.body, p.image_url, p.video_url, p.created_at,
-              u.name AS author_name, u.avatar_url AS author_photo,
+              u.name AS author_name, u.avatar_url AS author_photo, u.username AS author_username,
               (u.verified_badge_status = 'active' AND (u.verified_until IS NULL OR u.verified_until > NOW())) AS author_verified,
               (SELECT COUNT(*)::int FROM social_reactions r WHERE r.post_id = p.id) AS like_count,
               (SELECT COUNT(*)::int FROM social_comments c WHERE c.post_id = p.id AND c.status = 'active') AS comment_count
@@ -291,8 +434,17 @@ async function loadRepostOfs(repostOfIds: string[]): Promise<Map<string, any>> {
     for (const p of rows.rows) {
       out.set(String(p.id), {
         id: p.id,
-        author: { id: p.user_id, name: p.author_name, photo: p.author_photo, is_verified: !!p.author_verified },
-        body: p.body, message: p.body,
+        // Author shape mirrors the feed card — photo + avatar_url carry the
+        // SAME avatar so every client spelling renders (mobile repost card
+        // reads author.photo, web reads author.avatar_url); username powers
+        // the "Shared from @handle" attribution.
+        author: {
+          id: p.user_id, name: p.author_name,
+          username: p.author_username ?? null,
+          photo: p.author_photo, avatarUrl: p.author_photo, avatar_url: p.author_photo,
+          is_verified: !!p.author_verified,
+        },
+        body: p.body, message: p.body, content: p.body, caption: p.body,
         image_url: p.image_url, video_url: p.video_url,
         media: mediaByPost.get(String(p.id)) || [
           p.image_url ? { media_type: "image", url: p.image_url, poster_url: null } : null,
@@ -348,6 +500,7 @@ router.get("/feed", authenticateToken, checkSubscriptionStatus, async (req: Auth
 
     const postsRes = await query(
       `SELECT p.id, p.user_id, p.body, p.image_url, p.video_url, p.audience, p.share_count, p.created_at,
+              p.view_count,
               p.text_color, p.font, p.text_align, p.background_color, p.repost_of_id,
               u.name AS author_name, u.avatar_url AS author_photo,
               COALESCE(u.account_privacy, 'public') AS account_privacy,
@@ -370,17 +523,37 @@ router.get("/feed", authenticateToken, checkSubscriptionStatus, async (req: Auth
     // Ordered media carousels for this page — one batched query, grouped per
     // post. Older posts (created before the multi-media upgrade) have no rows
     // here and fall back to their legacy image_url/video_url columns.
-    const mediaByPost = new Map<string, Array<{ media_type: string; url: string; poster_url: string | null; sound_id: string | null; sound_title: string | null; sound_audio_url: string | null; sound_owner_id: string | null }>>();
+    const mediaByPost = new Map<string, Array<{ media_type: string; url: string | null; poster_url: string | null; sound_id: string | null; sound_title: string | null; sound_audio_url: string | null; sound_owner_id: string | null; sound_url: string | null; music_volume: number | null; video_volume: number | null; sound_start_ms: number | null; sound_duration_ms: number | null; music_start_ms: number | null; music_duration_ms: number | null; clip_start_ms: number | null; clip_duration_ms: number | null }>>();
     if (postIds.length) {
       try {
-        const mediaRes = await query(
-          `SELECT m.post_id, m.media_type, m.url, m.poster_url, m.sound_id,
-                  s.title AS sound_title, s.audio_url AS sound_audio_url, s.owner_id AS sound_owner_id
-           FROM social_post_media m
-           LEFT JOIN social_sounds s ON s.id = m.sound_id
-           WHERE m.post_id = ANY($1::uuid[]) ORDER BY m.post_id, m.position, m.created_at`,
-          [postIds],
-        );
+        let mediaRes;
+        try {
+          // Catalog-track columns (sound_url + mix volumes) ride on media
+          // rows — see schema.ts. On a cold deploy whose ALTERs have not run
+          // yet, retry with the legacy column set so the carousel still
+          // renders (catalog sound degrades, media does not vanish).
+          mediaRes = await query(
+            `SELECT m.post_id, m.media_type, m.url, m.poster_url, m.sound_id,
+                    COALESCE(s.title, m.sound_title) AS sound_title,
+                    s.audio_url AS sound_audio_url, s.owner_id AS sound_owner_id,
+                    m.sound_url, m.music_volume, m.video_volume,
+                    m.sound_start_ms, m.sound_duration_ms,
+                    m.music_start_ms, m.music_duration_ms, m.clip_start_ms, m.clip_duration_ms
+             FROM social_post_media m
+             LEFT JOIN social_sounds s ON s.id = m.sound_id
+             WHERE m.post_id = ANY($1::uuid[]) ORDER BY m.post_id, m.position, m.created_at`,
+            [postIds],
+          );
+        } catch {
+          mediaRes = await query(
+            `SELECT m.post_id, m.media_type, m.url, m.poster_url, m.sound_id,
+                    s.title AS sound_title, s.audio_url AS sound_audio_url, s.owner_id AS sound_owner_id
+             FROM social_post_media m
+             LEFT JOIN social_sounds s ON s.id = m.sound_id
+             WHERE m.post_id = ANY($1::uuid[]) ORDER BY m.post_id, m.position, m.created_at`,
+            [postIds],
+          );
+        }
         for (const row of mediaRes.rows) {
           const list = mediaByPost.get(String(row.post_id)) || [];
           list.push({
@@ -389,6 +562,18 @@ router.get("/feed", authenticateToken, checkSubscriptionStatus, async (req: Auth
             sound_title: row.sound_title || null,
             sound_audio_url: row.sound_audio_url || null,
             sound_owner_id: row.sound_owner_id || null,
+            sound_url: row.sound_url || null,
+            music_volume: row.music_volume == null ? null : Number(row.music_volume),
+            video_volume: row.video_volume == null ? null : Number(row.video_volume),
+            // Music clip (chosen segment) — stored on the media row. All alias
+            // spellings (sound_*_ms legacy, music_*_ms, clip_*_ms) resolve to the
+            // canonical keys so viewers replay exactly the chosen window.
+            sound_start_ms: row.sound_start_ms == null ? null : Number(row.sound_start_ms),
+            sound_duration_ms: row.sound_duration_ms == null ? null : Number(row.sound_duration_ms),
+            music_start_ms: row.music_start_ms != null ? Number(row.music_start_ms) : row.sound_start_ms != null ? Number(row.sound_start_ms) : null,
+            music_duration_ms: row.music_duration_ms != null ? Number(row.music_duration_ms) : row.sound_duration_ms != null ? Number(row.sound_duration_ms) : null,
+            clip_start_ms: row.clip_start_ms != null ? Number(row.clip_start_ms) : row.music_start_ms != null ? Number(row.music_start_ms) : row.sound_start_ms != null ? Number(row.sound_start_ms) : null,
+            clip_duration_ms: row.clip_duration_ms != null ? Number(row.clip_duration_ms) : row.music_duration_ms != null ? Number(row.music_duration_ms) : row.sound_duration_ms != null ? Number(row.sound_duration_ms) : null,
           });
           mediaByPost.set(String(row.post_id), list);
         }
@@ -450,6 +635,55 @@ router.get("/feed", authenticateToken, checkSubscriptionStatus, async (req: Auth
       for (const row of affRes.rows) affinity.set(String(row.author_id), Number(row.hits) || 0);
     } catch { /* affinity is best-effort — ranking still works without it */ }
 
+    // INTEREST AFFINITY (batched, single query) — hashtags this viewer engaged
+    // with over the last 30 days, weighted by how much they engaged: reactions
+    // + comments (30d) and distinct posts viewed under that tag (14d). Feeds
+    // the scorer's interest factor — the feed learns WHAT topics this viewer
+    // cares about, not just WHO they follow.
+    const tagAffinity = new Map<string, number>();
+    try {
+      const tagRes = await query(
+        `SELECT tag, SUM(n)::float8 AS weight FROM (
+           SELECT pt.tag AS tag, COUNT(*)::int AS n
+           FROM social_reactions r
+           JOIN social_post_tags pt ON pt.post_id = r.post_id
+           WHERE r.user_id = $1 AND r.created_at >= NOW() - INTERVAL '30 days'
+           GROUP BY pt.tag
+           UNION ALL
+           SELECT pt.tag AS tag, COUNT(*)::int AS n
+           FROM social_comments c
+           JOIN social_post_tags pt ON pt.post_id = c.post_id
+           WHERE c.user_id = $1 AND c.status = 'active' AND c.created_at >= NOW() - INTERVAL '30 days'
+           GROUP BY pt.tag
+           UNION ALL
+           SELECT pt.tag AS tag, COUNT(DISTINCT v.post_id)::int AS n
+           FROM social_post_views v
+           JOIN social_post_tags pt ON pt.post_id = v.post_id
+           WHERE v.viewer_id = $1 AND v.viewed_at >= NOW() - INTERVAL '14 days'
+           GROUP BY pt.tag
+         ) t GROUP BY tag`,
+        [userId],
+      );
+      for (const row of tagRes.rows) tagAffinity.set(String(row.tag).toLowerCase(), Number(row.weight) || 0);
+    } catch { /* tags are additive — ranking still works without them */ }
+
+    // SEEN/VIEWED (batched, single query) — how many times this viewer already
+    // viewed each post ON THIS PAGE. Already-seen posts sink in the ranking
+    // (not to zero) so the feed stops re-serving the same content first.
+    const viewedCounts = new Map<string, number>();
+    if (postIds.length) {
+      try {
+        const viewedRes = await query(
+          `SELECT post_id, COUNT(*)::int AS n
+           FROM social_post_views
+           WHERE viewer_id = $1 AND post_id = ANY($2::uuid[])
+           GROUP BY post_id`,
+          [userId, postIds],
+        );
+        for (const row of viewedRes.rows) viewedCounts.set(String(row.post_id), Number(row.n) || 0);
+      } catch { /* view ledger is best-effort */ }
+    }
+
     // Poll payloads for posts that carry one
     let pollsByPost = new Map<string, any>();
     if (postIds.length) {
@@ -458,26 +692,52 @@ router.get("/feed", authenticateToken, checkSubscriptionStatus, async (req: Auth
          WHERE pl.post_id = ANY($1::uuid[]) AND pl.status != 'removed'`,
         [postIds],
       );
+      // BATCHED poll tallies — the per-poll vote queries used to run 2 round
+      // trips PER POLL on the page (N+1). One GROUP BY per concern instead.
+      const pollIds = pollsRes.rows.map((pl: any) => pl.id);
+      const votesByPoll = new Map<string, Map<number, number>>();
+      const myVotesByPoll = new Map<string, number[]>();
+      if (pollIds.length) {
+        try {
+          const [allVotesRes, myVotesRes] = await Promise.all([
+            query(
+              `SELECT poll_id, option_index, COUNT(*)::int AS votes
+               FROM social_poll_votes WHERE poll_id = ANY($1::uuid[])
+               GROUP BY poll_id, option_index`,
+              [pollIds],
+            ),
+            query(
+              `SELECT poll_id, option_index FROM social_poll_votes
+               WHERE poll_id = ANY($1::uuid[]) AND user_id = $2`,
+              [pollIds, userId],
+            ),
+          ]);
+          for (const v of allVotesRes.rows) {
+            let m = votesByPoll.get(String(v.poll_id));
+            if (!m) { m = new Map(); votesByPoll.set(String(v.poll_id), m); }
+            m.set(Number(v.option_index), Number(v.votes) || 0);
+          }
+          for (const v of myVotesRes.rows) {
+            const list = myVotesByPoll.get(String(v.poll_id)) || [];
+            list.push(Number(v.option_index));
+            myVotesByPoll.set(String(v.poll_id), list);
+          }
+        } catch { /* polls degrade to zero counts on cold deploys */ }
+      }
       for (const pl of pollsRes.rows) {
         const options = (pl.options || []).map((o: any, i: number) => ({ ...o, index: i }));
-        const votesRes = await query(
-          `SELECT option_index, COUNT(*)::int AS votes FROM social_poll_votes WHERE poll_id = $1 GROUP BY option_index`,
-          [pl.id],
-        );
-        const myVotes = await query(
-          `SELECT option_index FROM social_poll_votes WHERE poll_id = $1 AND user_id = $2`,
-          [pl.id, userId],
-        );
-        const total = votesRes.rows.reduce((a, v) => a + v.votes, 0);
+        const votesMap = votesByPoll.get(String(pl.id)) || new Map<number, number>();
+        const myVoteList = myVotesByPoll.get(String(pl.id)) || [];
+        const total = options.reduce((a: number, o: any) => a + (votesMap.get(o.index) || 0), 0);
         pollsByPost.set(pl.post_id, {
           kind: "poll",
           id: pl.id,
           post_id: pl.post_id,
           question: pl.question,
-          options: options.map((o: any) => {
-            const votes = votesRes.rows.find((v) => v.option_index === o.index)?.votes || 0;
-            return { index: o.index, text: o.text, image_url: o.image_url ?? null, vote_count: votes };
-          }),
+          options: options.map((o: any) => ({
+            index: o.index, text: o.text, image_url: o.image_url ?? null,
+            vote_count: votesMap.get(o.index) || 0,
+          })),
           allow_multiple: pl.allow_multiple,
           hide_results_until_closed: pl.hide_results_until_closed,
           ends_at: pl.ends_at,
@@ -487,7 +747,7 @@ router.get("/feed", authenticateToken, checkSubscriptionStatus, async (req: Auth
           pool_withdrawn: Number(pl.pool_withdrawn) || 0,
           status: pl.status === "active" && pl.ends_at && new Date(pl.ends_at) < new Date() ? "closed" : pl.status,
           total_votes: total,
-          my_vote: myVotes.rows.length ? myVotes.rows.map((m) => m.option_index) : null,
+          my_vote: myVoteList.length ? myVoteList : null,
           created_at: pl.created_at,
           author: { id: pl.user_id, name: pl.poll_author },
         });
@@ -510,8 +770,12 @@ router.get("/feed", authenticateToken, checkSubscriptionStatus, async (req: Auth
           friendship_status: fMap.get(p.user_id) || "none",
           // "none" | "following" — seeded from social_follows on load so the
           // UI shows Following (with an Unfollow action) for accounts the
-          // viewer already follows.
+          // viewer already follows. is_following / is_followed_by_me are
+          // boolean aliases — the mobile feed card reads any of the three
+          // spellings to render Follow vs Following after a refresh.
           viewer_follow_status: p.user_id === userId ? "self" : followSet.has(String(p.user_id)) ? "following" : "none",
+          is_following: p.user_id !== userId && followSet.has(String(p.user_id)),
+          is_followed_by_me: p.user_id !== userId && followSet.has(String(p.user_id)),
         },
         message: poll ? poll.question : p.body,
         // `body`/`content` aliases — clients read item.body for text posts; the
@@ -528,19 +792,34 @@ router.get("/feed", authenticateToken, checkSubscriptionStatus, async (req: Auth
         // Ordered multi-media carousel — synthesized from the legacy columns
         // for posts created before social_post_media existed.
         media: mediaByPost.get(String(p.id)) || [
-          p.image_url ? { media_type: "image", url: p.image_url, poster_url: null, sound_id: null, sound_title: null, sound_audio_url: null, sound_owner_id: null } : null,
-          p.video_url ? { media_type: "video", url: p.video_url, poster_url: null, sound_id: null, sound_title: null, sound_audio_url: null, sound_owner_id: null } : null,
+          p.image_url ? { media_type: "image", url: p.image_url, poster_url: null, sound_id: null, sound_title: null, sound_audio_url: null, sound_owner_id: null, sound_url: null, music_volume: null, video_volume: null, music_start_ms: null, music_duration_ms: null, clip_start_ms: null, clip_duration_ms: null } : null,
+          p.video_url ? { media_type: "video", url: p.video_url, poster_url: null, sound_id: null, sound_title: null, sound_audio_url: null, sound_owner_id: null, sound_url: null, music_volume: null, video_volume: null, music_start_ms: null, music_duration_ms: null, clip_start_ms: null, clip_duration_ms: null } : null,
         ].filter(Boolean),
         // TikTok-style sound attribution — the first video's attached sound,
-        // surfaced so clients can render the "Use sound" affordance.
+        // surfaced so clients can render the "Use sound" affordance. Server
+        // sounds keep the {id,title,audio_url,owner_id} shape; a media row
+        // with a catalog pick (sound_url + sound_title, NO social_sounds row)
+        // returns the catalog shape so feed playback works for Audius tracks.
+        // clip_start_ms/clip_duration_ms carry the author's chosen segment
+        // (stored on the media row — the catalog itself has no clip data).
         sound: (() => {
-          const m = (mediaByPost.get(String(p.id)) || []).find((x: any) => x.sound_id);
-          return m ? { id: m.sound_id, title: m.sound_title, audio_url: m.sound_audio_url, owner_id: m.sound_owner_id } : null;
+          const list = mediaByPost.get(String(p.id)) || [];
+          const m = list.find((x: any) => x.sound_id) || list.find((x: any) => x.sound_url && x.sound_title);
+          if (!m) return null;
+          const clip = {
+            clip_start_ms: m.clip_start_ms ?? m.music_start_ms ?? m.sound_start_ms ?? null,
+            clip_duration_ms: m.clip_duration_ms ?? m.music_duration_ms ?? m.sound_duration_ms ?? null,
+            music_start_ms: m.music_start_ms ?? m.sound_start_ms ?? null,
+            music_duration_ms: m.music_duration_ms ?? m.sound_duration_ms ?? null,
+          };
+          if (m.sound_id) return { id: m.sound_id, title: m.sound_title, audio_url: m.sound_audio_url, owner_id: m.sound_owner_id, ...clip };
+          return { id: null, title: m.sound_title, audio_url: m.sound_url, source: "catalog", ...clip };
         })(),
         // Hashtags extracted at compose time — clients render them as chips
         // and deep-link into the tag feed.
         tags: tagsByPost.get(String(p.id)) || [],
         audience: p.audience,
+        view_count: Number(p.view_count) || 0,
         like_count: Number(p.like_count) || 0,
         comment_count: Number(p.comment_count) || 0,
         share_count: Number(p.share_count) || 0,
@@ -584,18 +863,30 @@ router.get("/feed", authenticateToken, checkSubscriptionStatus, async (req: Auth
       items = items.map((i) => ({ ...i, saved_collection_ids: savedMap.get(String(i.id)) || [] }));
     } catch { /* cosmetic */ }
 
-    // Embed repost originals (X-style attribution cards).
+    // Embed repost originals (X-style attribution cards). The embed rides
+    // BOTH `repost_of` (existing key) and `shared_from` (new alias — the
+    // mobile feed card reads shared_from first) so shared/reposted rows
+    // render "Shared from @handle" + the original preview everywhere.
     try {
       const repostIds = items.map((i: any) => i.repost_of_id).filter(Boolean);
       if (repostIds.length) {
         const repostMap = await loadRepostOfs(repostIds);
         items = items.map((i: any) => (i.repost_of_id && repostMap.has(String(i.repost_of_id))
-          ? { ...i, repost_of: repostMap.get(String(i.repost_of_id)) }
+          ? { ...i, repost_of: repostMap.get(String(i.repost_of_id)), shared_from: repostMap.get(String(i.repost_of_id)) }
           : i));
       }
     } catch { /* cosmetic */ }
 
-    items = rankFeed(items, boosts, { affinity, followed: followSet });
+    items = rankFeed(items, boosts, {
+      userId,
+      affinity,
+      followed: followSet,
+      tagAffinity,
+      viewedCounts,
+      // Exploration stays stable within a pagination window: the cursor (or
+      // "root" for the first page) seeds the deterministic epsilon.
+      explorationSeed: cursor ? cursor.toISOString() : "root",
+    });
 
     // Impression accounting for active boosts surfaced in this page (throttled
     // by only counting the first N boosted rows per request).
@@ -639,6 +930,14 @@ router.post("/posts", authenticateToken, checkSubscriptionStatus, upload.fields(
     // Poster frames — captured client-side per video (canvas snapshot), in the
     // same order as the videos were appended.
     const posterFiles = files.poster || [];
+    // Fail fast on oversized files — a 400MB video would otherwise upload
+    // fully (client → API), buffer in RAM, then die at the R2/proxy limits
+    // minutes later. Matches the 200MB guard the web composer enforces.
+    const POST_MAX_MEDIA_BYTES = 200 * 1024 * 1024;
+    const oversized = [...imageFiles, ...videoFiles].find((f) => (f.size || 0) > POST_MAX_MEDIA_BYTES);
+    if (oversized) {
+      return res.status(413).json({ success: false, error: "Video is too large — keep each file under 200MB" });
+    }
     // Ordered media sequence. The composer sends `media_order` (JSON array of
     // "image"|"video") so mixed carousels render in the user's chosen order;
     // when absent (old clients) fall back to images-then-videos.
@@ -660,51 +959,102 @@ router.post("/posts", authenticateToken, checkSubscriptionStatus, upload.fields(
       (await uploadMediaBuffer({ buffer: f.buffer, originalname: f.originalname, mimeType: f.mimetype, folder: "social-media", userId }))?.url || null;
 
     type MediaRow = { media_type: "image" | "video"; url: string | null; poster_url: string | null };
-    const mediaRows: MediaRow[] = [];
+    // Plan the row sequence first (same order rules as before), then upload
+    // EVERYTHING in parallel — carousels previously uploaded file-by-file,
+    // so a 5-media post paid 5 sequential round-trips to storage.
+    type PlanRow = { kind: "image" | "video"; file: Express.Multer.File; posterFile?: Express.Multer.File };
+    const plan: PlanRow[] = [];
     for (const kind of order) {
-      if (mediaRows.length >= MAX_MEDIA) break;
+      if (plan.length >= MAX_MEDIA) break;
       if (kind === "image" && imageQueue.length) {
-        mediaRows.push({ media_type: "image", url: await uploadOne(imageQueue.shift()!), poster_url: null });
+        plan.push({ kind: "image", file: imageQueue.shift()! });
       } else if (kind === "video" && videoQueue.length) {
-        const poster = posterQueue.length ? await uploadOne(posterQueue.shift()!) : null;
-        mediaRows.push({ media_type: "video", url: await uploadOne(videoQueue.shift()!), poster_url: poster });
+        plan.push({ kind: "video", file: videoQueue.shift()!, posterFile: posterQueue.shift() });
       }
     }
     // Leftover files when media_order was absent/short (cap respected).
-    while (mediaRows.length < MAX_MEDIA && (imageQueue.length || videoQueue.length)) {
-      if (imageQueue.length) mediaRows.push({ media_type: "image", url: await uploadOne(imageQueue.shift()!), poster_url: null });
-      else if (videoQueue.length) {
-        const poster = posterQueue.length ? await uploadOne(posterQueue.shift()!) : null;
-        mediaRows.push({ media_type: "video", url: await uploadOne(videoQueue.shift()!), poster_url: poster });
+    while (plan.length < MAX_MEDIA && (imageQueue.length || videoQueue.length)) {
+      if (imageQueue.length) plan.push({ kind: "image", file: imageQueue.shift()! });
+      else if (videoQueue.length) plan.push({ kind: "video", file: videoQueue.shift()!, posterFile: posterQueue.shift() });
+    }
+    const mediaRows: MediaRow[] = await Promise.all(plan.map(async (p) => {
+      if (p.kind === "image") return { media_type: "image" as const, url: await uploadOne(p.file), poster_url: null };
+      const poster = p.posterFile ? await uploadOne(p.posterFile) : null;
+      return { media_type: "video" as const, url: await uploadOne(p.file), poster_url: poster };
+    }));
+
+    // ---------------------------------------------------------------------
+    // REPLAY REPOSTING — clients may create a feed post from media that
+    // ALREADY exists on the API (the replay composer passes the original
+    // URLs/keys instead of re-uploading the bytes). Optional `media_urls`
+    // body field: an array of strings (max 4). Each entry is accepted ONLY
+    // when it is one of:
+    //   1. an https URL on THIS api host (apiOrigin)
+    //   2. a root-relative path starting with /files/ or /uploads/
+    //   3. a bare R2 object key matching the storage upload key patterns
+    //      ("<folder>/<stem>.<ext>" — e.g. "social-media/1234-abcd.mp4")
+    // Anything else is rejected with 400 (never an open fetch/proxy surface).
+    // Accepted entries become media rows in the SAME shape the upload path
+    // builds (media_type from the extension, poster_url null) and are
+    // appended to the carousel, so the persisted rows + response match the
+    // uploaded-media path exactly.
+    // ---------------------------------------------------------------------
+    const apiOrigin = String(
+      process.env.API_PUBLIC_BASE_URL || process.env.APP_BASE_URL || "https://api.metricorex.com",
+    ).replace(/\/$/, "");
+    const rawMediaUrls = req.body?.media_urls;
+    const mediaUrlEntries: string[] = Array.isArray(rawMediaUrls)
+      ? rawMediaUrls.map((x: any) => String(x ?? "").trim()).filter(Boolean)
+      : [];
+    if (mediaUrlEntries.length > 4) {
+      return res.status(400).json({ success: false, error: "Too many media_urls entries (max 4)" });
+    }
+    const MEDIA_URL_REJECT = "Invalid media_urls entry — use an https URL on this host, a /files/… or /uploads/… path, or a bare storage key";
+    const isOwnHostUrl = (s: string) => {
+      try {
+        const u = new URL(s);
+        // Origin comparison covers protocol + host + port, so only https URLs
+        // on the API's own origin pass (apiOrigin is an https origin).
+        return u.origin === apiOrigin;
+      } catch { return false; }
+    };
+    const isUploadKeyLike = (s: string) =>
+      !s.startsWith("/") && !/^https?:\/\//i.test(s)
+      && !s.includes("..") && !s.includes("\\") && !s.includes("?") && !s.includes("#")
+      && /\.[A-Za-z0-9]{1,5}$/.test(s);
+    const mediaTypeForEntry = (s: string): "image" | "video" => {
+      const ext = s.split("?")[0].split("#")[0].split(".").pop()?.toLowerCase() || "";
+      return ["mp4", "mov", "webm"].includes(ext) ? "video" : "image";
+    };
+    for (const entry of mediaUrlEntries) {
+      let abs: string;
+      if (/^https?:\/\//i.test(entry)) {
+        if (!isOwnHostUrl(entry)) return res.status(400).json({ success: false, error: MEDIA_URL_REJECT });
+        abs = entry;
+      } else if (entry.startsWith("/")) {
+        if (!/^\/(files|uploads)\//.test(entry)) return res.status(400).json({ success: false, error: MEDIA_URL_REJECT });
+        abs = resolveAbsoluteUrl(entry);
+      } else {
+        if (!isUploadKeyLike(entry)) return res.status(400).json({ success: false, error: MEDIA_URL_REJECT });
+        // Bare R2 object key — normalize to the /files/<key> media route and
+        // absolutize (same normalization uploadMediaBuffer applies to keys).
+        abs = resolveAbsoluteUrl(`/files/${entry}`);
       }
+      mediaRows.push({ media_type: mediaTypeForEntry(abs), url: abs, poster_url: null });
     }
 
-    // Server-side poster fill — any video that arrived WITHOUT a client-captured
-    // frame (old clients, mobile app, failed canvas capture) gets a thumbnail
-    // extracted on the host with ffmpeg. Best-effort per video: a missing
-    // binary or an exotic codec degrades to the no-poster path and never fails
-    // the post. Keeps og:image/feed thumbnails real for EVERY video post.
-    // Pair video rows with their original buffers in upload order.
+    // Server-side poster fill — videos that arrived WITHOUT a client-captured
+    // frame used to block the response on ffmpeg (up to ~90s per video at
+    // three retry offsets) — the "upload hangs at 99%" complaint. Extraction
+    // now runs AFTER the response, and the rows are patched once ready
+    // (post id + sound cover included — see fillPostersForPost below).
+    const pendingPosters: Array<{ file: Express.Multer.File }> = [];
     {
-      const videoRowIdx: number[] = [];
-      mediaRows.forEach((m, i) => { if (m.media_type === "video") videoRowIdx.push(i); });
-      for (let v = 0; v < videoRowIdx.length && v < videoFiles.length; v++) {
-        const row = mediaRows[videoRowIdx[v]];
-        if (row.poster_url) continue; // client already supplied a poster
-        try {
-          const frame = await extractVideoPosterFrame(videoFiles[v].buffer, { maxWidth: 720 });
-          if (frame) {
-            const up = await uploadMediaBuffer({
-              buffer: frame,
-              originalname: `poster-${v}.jpg`,
-              mimeType: "image/jpeg",
-              folder: "social-media",
-              userId,
-            });
-            if (up?.url) row.poster_url = up.url;
-          }
-        } catch (err: any) {
-          console.warn("social/posts server-side poster extraction skipped:", err?.message);
+      let videoIdx = 0;
+      for (const row of mediaRows) {
+        if (row.media_type === "video") {
+          const file = videoFiles[videoIdx++];
+          if (file && !row.poster_url) pendingPosters.push({ file });
         }
       }
     }
@@ -726,6 +1076,31 @@ router.post("/posts", authenticateToken, checkSubscriptionStatus, upload.fields(
       if (req.body?.video_url) videoUrl = String(req.body.video_url).slice(0, 500);
       if (imageUrl) mediaRows.push({ media_type: "image", url: imageUrl, poster_url: null });
       if (videoUrl) mediaRows.push({ media_type: "video", url: videoUrl, poster_url: null });
+    }
+    // URL-LIST SHAPE (mobile repost-to-feed, commit dad65ad): clients that
+    // already uploaded elsewhere send `media_urls` — a JSON array of strings,
+    // a JSON-encoded array string, or a newline/comma-separated list. Each
+    // entry becomes a media row (video detected from the extension) so the
+    // carousel + back-compat columns behave exactly like file uploads.
+    if (!mediaRows.length && req.body?.media_urls != null) {
+      let urls: string[] = [];
+      const rawUrls = req.body.media_urls;
+      try {
+        const parsed = typeof rawUrls === "string" ? JSON.parse(rawUrls) : rawUrls;
+        if (Array.isArray(parsed)) urls = parsed.map((x) => String(x ?? "").trim());
+        else if (typeof parsed === "string") urls = parsed.split(/[\n,]+/);
+      } catch {
+        urls = String(rawUrls).split(/[\n,]+/);
+      }
+      const VIDEO_URL_RE = /\.(mp4|mov|m4v|webm|avi|mkv|3gp)(\?|$)/i;
+      for (const u of urls) {
+        if (mediaRows.length >= MAX_MEDIA) break;
+        if (!/^https?:\/\//i.test(u)) continue;
+        mediaRows.push({ media_type: VIDEO_URL_RE.test(u) ? "video" : "image", url: u.slice(0, 2000), poster_url: null });
+      }
+      // Back-compat columns must reflect the URL rows too (OG previews).
+      if (!imageUrl) imageUrl = mediaRows.find((m) => m.media_type === "image")?.url || null;
+      if (!videoUrl) videoUrl = mediaRows.find((m) => m.media_type === "video")?.url || null;
     }
     if (!body && !mediaRows.length) return res.status(400).json({ success: false, error: "Write something or attach a photo/video" });
     if (body.length > 5000) return res.status(400).json({ success: false, error: "Post is too long (max 5000 characters)" });
@@ -757,6 +1132,31 @@ router.post("/posts", authenticateToken, checkSubscriptionStatus, upload.fields(
       ).catch(() => ({ rows: [] as any[] }));
       if (s.rows.length) attachedSoundId = s.rows[0].id;
     }
+    // Catalog (Audius) tracks — the composer also sends sound_url/sound_title
+    // + mix volumes for picks that have no social_sounds row. These ride
+    // directly on the media row (see schema.ts) so the feed can play
+    // them; dropping them used to make catalog-track posts silent.
+    const catalogSoundUrl = String(req.body?.sound_url ?? "").trim().slice(0, 2000) || null;
+    const catalogSoundTitle = String(req.body?.sound_title ?? "").trim().slice(0, 200) || null;
+    const clampVolume = (v: any, d: number) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : d;
+    };
+    // MUSIC CLIP SEGMENT (MusicClipSheet) — the part of the track the author
+    // picked, persisted so viewers replay exactly that window. Clients send
+    // music_start_ms/music_duration_ms; clip_start_ms/clip_duration_ms is the
+    // alias spelling (some sweeps send both — prefer the explicit clip_*).
+    const parseMs = (v: any): number | null => {
+      const n = Number(v);
+      return Number.isFinite(n) && n >= 0 && n <= 60 * 60 * 1000 ? Math.round(n) : null;
+    };
+    const musicStartMs = parseMs(req.body?.music_start_ms ?? req.body?.clip_start_ms ?? req.body?.sound_start_ms);
+    const musicDurationMs = parseMs(req.body?.music_duration_ms ?? req.body?.clip_duration_ms ?? req.body?.sound_duration_ms);
+    const catalogMusicVolume =
+      req.body?.music_volume != null ? clampVolume(req.body.music_volume, 0.8) : null;
+    const catalogVideoVolume =
+      req.body?.video_volume != null ? clampVolume(req.body.video_volume, 1.0) : null;
+    const hasCatalogSound = !!(catalogSoundUrl && catalogSoundTitle);
 
     const r = await query(
       `INSERT INTO social_posts (user_id, body, image_url, video_url, audience, text_color, font, text_align, background_color) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
@@ -765,16 +1165,82 @@ router.post("/posts", authenticateToken, checkSubscriptionStatus, upload.fields(
     const postId = r.rows[0].id;
     // Persist the ordered carousel (best-effort — a media-row failure must not
     // fail the post, the back-compat columns already carry the first media).
-    const savedMedia: Array<{ media_type: string; url: string | null; poster_url: string | null }> = [];
+    const savedMedia: Array<{ media_type: string; url: string | null; poster_url: string | null; sound_id?: string | null; sound_url?: string | null; sound_title?: string | null; music_volume?: number | null; video_volume?: number | null; music_start_ms?: number | null; music_duration_ms?: number | null; clip_start_ms?: number | null; clip_duration_ms?: number | null }> = [];
     for (let i = 0; i < mediaRows.length; i++) {
       const m = mediaRows[i];
       if (!m.url) continue;
-      const rowSoundId = m.media_type === "video" ? attachedSoundId : null;
+      const isVideo = m.media_type === "video";
+      void isVideo;
+      // Sound attribution rides EVERY media row (photo, video AND text-card):
+      // both the server-sound id ("Use this sound" flow) and the catalog
+      // fields below used to be video-gated, so photo/text posts with an
+      // attached track played silent after a refresh. Volumes only accompany
+      // an actual catalog pick — never invent a mix for a plain media post.
+      const rowSoundId = attachedSoundId;
+      const rowSoundUrl = catalogSoundUrl;
+      const rowSoundTitle = catalogSoundTitle;
+      const rowMusicVolume = hasCatalogSound ? (catalogMusicVolume ?? 0.8) : catalogMusicVolume;
+      const rowVideoVolume = hasCatalogSound ? (catalogVideoVolume ?? 1.0) : catalogVideoVolume;
+      const rowMusicStartMs = musicStartMs;
+      const rowMusicDurationMs = musicDurationMs;
       await query(
-        `INSERT INTO social_post_media (post_id, media_type, url, poster_url, position, sound_id) VALUES ($1,$2,$3,$4,$5,$6)`,
-        [postId, m.media_type, m.url, m.poster_url, i, rowSoundId],
-      ).catch(() => {});
-      savedMedia.push({ media_type: m.media_type, url: m.url, poster_url: m.poster_url });
+        `INSERT INTO social_post_media (post_id, media_type, url, poster_url, position, sound_id, sound_url, sound_title, music_volume, video_volume, music_start_ms, music_duration_ms, clip_start_ms, clip_duration_ms)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+        [postId, m.media_type, m.url, m.poster_url, i, rowSoundId, rowSoundUrl, rowSoundTitle, rowMusicVolume, rowVideoVolume, rowMusicStartMs, rowMusicDurationMs, rowMusicStartMs, rowMusicDurationMs],
+      ).catch(async () => {
+        // Cold deploy without the catalog-sound/clip columns yet — retry with
+        // the legacy column set so the media row itself still lands.
+        await query(
+          `INSERT INTO social_post_media (post_id, media_type, url, poster_url, position, sound_id) VALUES ($1,$2,$3,$4,$5,$6)`,
+          [postId, m.media_type, m.url, m.poster_url, i, rowSoundId],
+        ).catch(() => {});
+      });
+      savedMedia.push({ media_type: m.media_type, url: m.url, poster_url: m.poster_url, sound_id: rowSoundId, sound_url: rowSoundUrl, sound_title: rowSoundTitle, music_volume: rowMusicVolume, video_volume: rowVideoVolume, music_start_ms: rowMusicStartMs, music_duration_ms: rowMusicDurationMs, clip_start_ms: rowMusicStartMs, clip_duration_ms: rowMusicDurationMs });
+    }
+
+    // TEXT-CARD posts (no photo/video) still attach music — persist the sound
+    // on ONE synthetic media row (media_type='text', url NULL — the migration
+    // relaxed url's NOT NULL for exactly this row). Every media renderer
+    // filters empty urls out, while the feed sound map (which reads ANY media
+    // row) picks the track up so text posts play their music like photos do.
+    if (!mediaRows.length && (catalogSoundUrl || catalogSoundTitle || musicStartMs != null)) {
+      const textMusicVolume = hasCatalogSound ? (catalogMusicVolume ?? 0.8) : catalogMusicVolume;
+      const textVideoVolume = hasCatalogSound ? (catalogVideoVolume ?? 1.0) : catalogVideoVolume;
+      await query(
+        `INSERT INTO social_post_media (post_id, media_type, url, poster_url, position, sound_id, sound_url, sound_title, music_volume, video_volume, music_start_ms, music_duration_ms, clip_start_ms, clip_duration_ms)
+         VALUES ($1,'text',NULL,NULL,0,NULL,$2,$3,$4,$5,$6,$7,$8,$9)`,
+        [postId, catalogSoundUrl, catalogSoundTitle, textMusicVolume, textVideoVolume, musicStartMs, musicDurationMs, musicStartMs, musicDurationMs],
+      ).catch(() => {}); // cosmetic-only row — the post itself already landed
+      savedMedia.push({ media_type: "text", url: null, poster_url: null, sound_url: catalogSoundUrl, sound_title: catalogSoundTitle, music_volume: textMusicVolume, video_volume: textVideoVolume, music_start_ms: musicStartMs, music_duration_ms: musicDurationMs, clip_start_ms: musicStartMs, clip_duration_ms: musicDurationMs });
+    }
+
+    // FIRE-AND-FORGET poster fill (see pendingPosters above): ffmpeg-extract
+    // a frame per poster-less video, upload it, then patch the media row,
+    // the back-compat image_url column AND the minted original-sound cover.
+    // Never blocks the create response; individual failures are logged and
+    // skipped — the post itself is already live.
+    if (pendingPosters.length) {
+      void (async () => {
+        for (const { file } of pendingPosters) {
+          try {
+            const frame = await extractVideoPosterFrame(file.buffer, { maxWidth: 720 });
+            if (!frame) continue;
+            const up = await uploadMediaBuffer({
+              buffer: frame,
+              originalname: "poster-async.jpg",
+              mimeType: "image/jpeg",
+              folder: "social-media",
+              userId,
+            });
+            if (!up?.url) continue;
+            await query(`UPDATE social_post_media SET poster_url = $2 WHERE post_id = $1 AND poster_url IS NULL AND media_type = 'video'`, [postId, up.url]).catch(() => {});
+            await query(`UPDATE social_posts SET image_url = $2 WHERE id = $1 AND image_url IS NULL`, [postId, up.url]).catch(() => {});
+            await query(`UPDATE social_sounds SET source_poster_url = $2 WHERE source_post_id = $1 AND source_poster_url IS NULL`, [postId, up.url]).catch(() => {});
+          } catch (err: any) {
+            console.warn("social/posts async poster fill skipped:", err?.message);
+          }
+        }
+      })().catch(() => {});
     }
 
     // Sound bookkeeping (best-effort — never fails the post):
@@ -790,7 +1256,9 @@ router.post("/posts", authenticateToken, checkSubscriptionStatus, upload.fields(
           [attachedSoundId],
         );
         if (bump.rows.length) soundPayload = bump.rows[0];
-      } else {
+      } else if (!hasCatalogSound) {
+        // Catalog picks are NOT the author's original audio — skip minting so
+        // the picked track isn't overridden by a bogus "original sound" row.
         const firstVideo = savedMedia.find((m) => m.media_type === "video");
         if (firstVideo) {
           const ownerName = await query(`SELECT name FROM users WHERE id = $1`, [userId]);
@@ -831,9 +1299,27 @@ router.post("/posts", authenticateToken, checkSubscriptionStatus, upload.fields(
           image_url: r.rows[0].image_url, video_url: r.rows[0].video_url,
           media: savedMedia.map((m, i) => ({
             ...m,
-            sound_id: m.media_type === "video" && soundPayload ? soundPayload.id : null,
+            // Server-sound id rides EVERY row (photo posts can carry a track
+            // too); a minted ORIGINAL sound binds to video rows only.
+            sound_id: m.sound_id || (m.media_type === "video" && soundPayload ? soundPayload.id : null),
+            sound_url: m.media_type === "video" && soundPayload ? null : (m.sound_url ?? null),
+            sound_title: m.media_type === "video" && soundPayload ? null : (m.sound_title ?? null),
+            music_volume: m.music_volume ?? null,
+            video_volume: m.video_volume ?? null,
+            music_start_ms: m.music_start_ms ?? null,
+            music_duration_ms: m.music_duration_ms ?? null,
+            clip_start_ms: m.clip_start_ms ?? null,
+            clip_duration_ms: m.clip_duration_ms ?? null,
           })),
-          sound: soundPayload ? { id: soundPayload.id, title: soundPayload.title, audio_url: soundPayload.audio_url, owner_id: soundPayload.owner_id } : null,
+          // Server-sound shape stays {id,title,audio_url,owner_id}; a catalog
+          // pick (no social_sounds row) mirrors the feed's catalog shape so
+          // the composer's post plays immediately. clip_* keys carry the
+          // picked segment (the player reads them on every surface).
+          sound: soundPayload
+            ? { id: soundPayload.id, title: soundPayload.title, audio_url: soundPayload.audio_url, owner_id: soundPayload.owner_id, music_start_ms: musicStartMs ?? null, music_duration_ms: musicDurationMs ?? null, clip_start_ms: musicStartMs ?? null, clip_duration_ms: musicDurationMs ?? null }
+            : hasCatalogSound || catalogSoundUrl
+              ? { id: null, title: catalogSoundTitle, audio_url: catalogSoundUrl, source: "catalog", music_start_ms: musicStartMs ?? null, music_duration_ms: musicDurationMs ?? null, clip_start_ms: musicStartMs ?? null, clip_duration_ms: musicDurationMs ?? null }
+              : null,
           tags: cleanTags,
           like_count: 0, comment_count: 0,
           share_count: 0, liked_by_me: false, created_at: r.rows[0].created_at,
@@ -850,7 +1336,11 @@ router.get("/posts/:id", authenticateToken, async (req: AuthenticatedRequest, re
   try {
     const userId = req.user!.userId;
     const p = await query(
-      `SELECT p.*, u.name AS author_name, u.avatar_url AS author_photo,
+      `SELECT p.*, u.name AS author_name, u.avatar_url AS author_photo, u.username AS author_username,
+              (u.verified_badge_status = 'active' AND (u.verified_until IS NULL OR u.verified_until > NOW())) AS author_verified,
+              COALESCE(u.account_privacy, 'public') AS account_privacy,
+              EXISTS (SELECT 1 FROM social_follows f
+                       WHERE f.follower_id = $2 AND f.following_id = p.user_id AND f.status = 'active') AS viewer_follows,
               (SELECT COUNT(*)::int FROM social_reactions r WHERE r.post_id = p.id) AS like_count,
               (SELECT r.type FROM social_reactions r WHERE r.post_id = p.id AND r.user_id = $2 LIMIT 1) AS my_reaction
        FROM social_posts p JOIN users u ON u.id = p.user_id WHERE p.id = $1`,
@@ -858,19 +1348,78 @@ router.get("/posts/:id", authenticateToken, async (req: AuthenticatedRequest, re
     );
     if (!p.rows.length) return res.status(404).json({ success: false, error: "Post not found" });
     // Ordered media carousel (falls back to the legacy columns when empty).
+    // Sound columns ride the rows (same shape as the feed) so the TikTok-style
+    // "Use sound" affordance survives the post-detail refresh too.
     const m = await query(
-      `SELECT media_type, url, poster_url FROM social_post_media WHERE post_id = $1 ORDER BY position, created_at`,
+      `SELECT m.post_id, m.media_type, m.url, m.poster_url, m.sound_id,
+              COALESCE(s.title, m.sound_title) AS sound_title,
+              s.audio_url AS sound_audio_url, s.owner_id AS sound_owner_id,
+              m.sound_url, m.music_volume, m.video_volume,
+              m.sound_start_ms, m.sound_duration_ms,
+              m.music_start_ms, m.music_duration_ms, m.clip_start_ms, m.clip_duration_ms
+       FROM social_post_media m
+       LEFT JOIN social_sounds s ON s.id = m.sound_id
+       WHERE m.post_id = $1 ORDER BY m.position, m.created_at`,
       [req.params.id],
     );
     const post = p.rows[0];
-    post.media = m.rows.length
-      ? m.rows
-      : [post.image_url ? { media_type: "image", url: post.image_url, poster_url: null } : null,
-         post.video_url ? { media_type: "video", url: post.video_url, poster_url: null } : null].filter(Boolean);
+    const mediaRows = m.rows.length
+      ? m.rows.map((row: any) => ({
+          media_type: row.media_type,
+          url: row.url,
+          poster_url: row.poster_url,
+          sound_id: row.sound_id || null,
+          sound_title: row.sound_title || null,
+          sound_audio_url: row.sound_audio_url || null,
+          sound_owner_id: row.sound_owner_id || null,
+          sound_url: row.sound_url || null,
+          music_volume: row.music_volume === null || row.music_volume === undefined ? null : Number(row.music_volume),
+          video_volume: row.video_volume === null || row.video_volume === undefined ? null : Number(row.video_volume),
+          // Music clip (chosen segment) — stored on the media row. All alias
+          // spellings (sound_*_ms legacy, music_*_ms, clip_*_ms) resolve to the
+          // canonical keys so viewers replay exactly the chosen window.
+          sound_start_ms: row.sound_start_ms == null ? null : Number(row.sound_start_ms),
+          sound_duration_ms: row.sound_duration_ms == null ? null : Number(row.sound_duration_ms),
+          music_start_ms: row.music_start_ms != null ? Number(row.music_start_ms) : row.sound_start_ms != null ? Number(row.sound_start_ms) : null,
+          music_duration_ms: row.music_duration_ms != null ? Number(row.music_duration_ms) : row.sound_duration_ms != null ? Number(row.sound_duration_ms) : null,
+          clip_start_ms: row.clip_start_ms != null ? Number(row.clip_start_ms) : row.music_start_ms != null ? Number(row.music_start_ms) : row.sound_start_ms != null ? Number(row.sound_start_ms) : null,
+          clip_duration_ms: row.clip_duration_ms != null ? Number(row.clip_duration_ms) : row.music_duration_ms != null ? Number(row.music_duration_ms) : row.sound_duration_ms != null ? Number(row.sound_duration_ms) : null,
+        }))
+      : ([post.image_url ? { media_type: "image", url: post.image_url, poster_url: null } : null,
+          post.video_url ? { media_type: "video", url: post.video_url, poster_url: null } : null].filter(Boolean) as any[]);
+    post.media = mediaRows;
+    // TikTok-style sound attribution — same shape the feed emits: server
+    // sounds keep {id,title,audio_url,owner_id}; a catalog pick (no
+    // social_sounds row) mirrors {id:null,title,audio_url,source:"catalog"}.
+    // clip_*/music_* ride both shapes so the player can replay the segment.
+    const soundMedia = mediaRows.find((x: any) => x.sound_id) || mediaRows.find((x: any) => x.sound_url && x.sound_title);
+    post.sound = soundMedia
+      ? soundMedia.sound_id
+        ? { id: soundMedia.sound_id, title: soundMedia.sound_title, audio_url: soundMedia.sound_audio_url, owner_id: soundMedia.sound_owner_id, music_start_ms: soundMedia.music_start_ms ?? null, music_duration_ms: soundMedia.music_duration_ms ?? null, clip_start_ms: soundMedia.clip_start_ms ?? null, clip_duration_ms: soundMedia.clip_duration_ms ?? null }
+        : { id: null, title: soundMedia.sound_title, audio_url: soundMedia.sound_url, source: "catalog", music_start_ms: soundMedia.music_start_ms ?? null, music_duration_ms: soundMedia.music_duration_ms ?? null, clip_start_ms: soundMedia.clip_start_ms ?? null, clip_duration_ms: soundMedia.clip_duration_ms ?? null }
+      : null;
     if (post.repost_of_id) {
       const embed = await loadRepostOfs([post.repost_of_id]);
-      post.repost_of = embed.get(String(post.repost_of_id)) || null;
+      const embedCard = embed.get(String(post.repost_of_id)) || null;
+      post.repost_of = embedCard;
+      // `shared_from` alias — mobile/web share cards read either key.
+      post.shared_from = embedCard;
     }
+    // Author object + the viewer's follow state (feed parity) — the post
+    // detail header renders Follow/Following from these keys after refresh.
+    post.author = {
+      id: post.user_id,
+      name: post.author_name,
+      photo: post.author_photo,
+      avatarUrl: post.author_photo,
+      avatar_url: post.author_photo,
+      username: (post as any).author_username ?? null,
+      is_private: post.account_privacy === "private",
+      is_verified: !!(post as any).author_verified,
+      viewer_follow_status: post.user_id === userId ? "self" : post.viewer_follows ? "following" : "none",
+      is_following: post.user_id !== userId && !!post.viewer_follows,
+      is_followed_by_me: post.user_id !== userId && !!post.viewer_follows,
+    };
     res.json({ success: true, data: { post } });
   } catch (e: any) {
     res.status(500).json({ success: false, error: "Could not load post" });
@@ -917,6 +1466,17 @@ async function shapeSavedPosts(userId: string, postIds: string[]) {
     [userId, postIds],
   );
   const ids = postsRes.rows.map((r) => r.id);
+
+  // Follow state per author (batched, one query) — the Saved page's
+  // Follow/Following button must reflect reality, not reset to "Follow".
+  const followSet = new Set<string>();
+  try {
+    const followRes = await query(
+      `SELECT following_id FROM social_follows WHERE follower_id = $1 AND following_id = ANY($2::uuid[])`,
+      [userId, [...new Set(postsRes.rows.map((r) => String(r.user_id)))]],
+    );
+    for (const row of followRes.rows) followSet.add(String(row.following_id));
+  } catch { /* cosmetic — follow state degrades to "none" */ }
 
   const mediaByPost = new Map<string, Array<{ media_type: string; url: string; poster_url: string | null }>>();
   if (ids.length) {
@@ -994,7 +1554,9 @@ async function shapeSavedPosts(userId: string, postIds: string[]) {
           is_private: p.account_privacy === "private",
           is_verified: !!p.author_verified,
           friendship_status: "none",
-          viewer_follow_status: p.user_id === userId ? "self" : "none",
+          viewer_follow_status: p.user_id === userId ? "self" : followSet.has(String(p.user_id)) ? "following" : "none",
+          is_following: p.user_id !== userId && followSet.has(String(p.user_id)),
+          is_followed_by_me: p.user_id !== userId && followSet.has(String(p.user_id)),
         },
         message: poll ? poll.question : p.body,
         body: p.body,
@@ -1426,6 +1988,10 @@ router.post("/posts/:id/react", authenticateToken, async (req: AuthenticatedRequ
           title: "New reaction",
           message: `Someone reacted ${type} to your post`,
           type: "social",
+          // Deep link: tapping the bell row opens THIS post (was actionless →
+          // the client fell back to Home).
+          actionUrl: `/post/${req.params.id}`,
+          metadata: { postId: req.params.id },
         }).catch(() => {});
       }
     }
@@ -1500,8 +2066,10 @@ router.get("/posts/:id/comments", authenticateToken, async (req: AuthenticatedRe
       // only `message` made every comment render as username-only.
       message: c.body, body: c.body, content: c.body,
       like_count: c.like_count, liked_by_me: !!c.liked_by_me,
-      // Voice comment payload (null for plain text comments).
-      audio_url: c.audio_url ?? null,
+      // Voice comment payload (null for plain text comments). audio_url is
+      // ALWAYS absolutized — root-relative values broke web ("Voice note
+      // unavailable") and mobile playback.
+      audio_url: absoluteMediaUrl(c.audio_url),
       audio_duration_ms: c.audio_duration_ms ?? null,
       // Edit = your own comment. Delete = your own comment, any comment on
       // your post, or platform admin.
@@ -1566,14 +2134,46 @@ router.post("/posts/:id/comments", authenticateToken, uploadAudio.single("audio"
         title: "New comment",
         message: preview.slice(0, 80),
         type: "social",
+        // Deep link: tapping the push opens THIS post's comment sheet.
+        actionUrl: `/post/${req.params.id}`,
+        metadata: { postId: req.params.id, openComments: true },
       }).catch(() => {});
+      // FCM push so a backgrounded/closed app still alerts; tapping it lands
+      // straight on the post's comment section (type=comment + openComments).
+      // The data also carries the comment id (and the parent comment id when
+      // this is a threaded reply) so the app's push QUICK-REPLY action can
+      // POST /social/posts/:id/comments { body, parent_id } without opening
+      // the thread first — a payload without those ids left the quick-reply
+      // with nothing to send to.
+      const postOwnerId = post.rows[0].user_id;
+      query(`SELECT name FROM users WHERE id = $1`, [userId])
+        .then((n) =>
+          sendPushToUsers(
+            [{ userId: postOwnerId }],
+            {
+              title: `${n.rows[0]?.name || "Someone"} commented on your post`,
+              body: preview.slice(0, 120) || "Tap to view the comment",
+              data: {
+                type: "comment",
+                postId: String(req.params.id),
+                commentId: String(r.rows[0].id),
+                ...(parentId
+                  ? { parentId: String(parentId), threadId: String(parentId) }
+                  : {}),
+                openComments: "true",
+              },
+            },
+            { inApp: false },
+          ),
+        )
+        .catch(() => {});
     }
     const u = await query(`SELECT name, avatar_url FROM users WHERE id = $1`, [userId]);
     const comment = {
       id: r.rows[0].id, post_id: req.params.id, parent_id: parentId,
       author: { id: userId, name: u.rows[0]?.name, photo: u.rows[0]?.avatar_url },
       body, message: body, content: body,
-      audio_url: audioUrl, audio_duration_ms: audioDurationMs,
+      audio_url: absoluteMediaUrl(audioUrl), audio_duration_ms: audioDurationMs,
       like_count: 0, created_at: r.rows[0].created_at,
     };
     res.status(201).json({ success: true, data: { comment }, comment });
@@ -1644,7 +2244,7 @@ router.patch("/comments/:id", authenticateToken, async (req: AuthenticatedReques
 router.post("/comments/:id/like", authenticateToken, async (req: AuthenticatedRequest, res) => {
   try {
     const userId = req.user!.userId;
-    const c = await query(`SELECT id, user_id FROM social_comments WHERE id = $1 AND status = 'active'`, [req.params.id]);
+    const c = await query(`SELECT id, user_id, post_id FROM social_comments WHERE id = $1 AND status = 'active'`, [req.params.id]);
     if (!c.rows.length) return res.status(404).json({ success: false, error: "Comment not found" });
     const existing = await query(
       `SELECT id FROM social_comment_likes WHERE comment_id = $1 AND user_id = $2`,
@@ -1666,6 +2266,9 @@ router.post("/comments/:id/like", authenticateToken, async (req: AuthenticatedRe
           title: "New like",
           message: "Someone liked your comment",
           type: "social",
+          // Deep link: opens the post's comment sheet (where the comment is).
+          actionUrl: `/post/${c.rows[0].post_id}`,
+          metadata: { postId: c.rows[0].post_id, openComments: true },
         }).catch(() => {});
       }
     }
@@ -1705,12 +2308,26 @@ router.patch("/posts/:id", authenticateToken, async (req: AuthenticatedRequest, 
 // ---------------------------------------------------------------------------
 router.post("/posts/:id/share", authenticateToken, async (req: AuthenticatedRequest, res) => {
   try {
+    const userId = req.user!.userId;
     const r = await query(
-      `UPDATE social_posts SET share_count = share_count + 1 WHERE id = $1 AND status = 'active' RETURNING share_count`,
+      `UPDATE social_posts SET share_count = share_count + 1 WHERE id = $1 AND status = 'active' RETURNING id, share_count`,
       [req.params.id],
     );
     if (!r.rows.length) return res.status(404).json({ success: false, error: "Post not found" });
-    res.json({ success: true, data: { share_count: r.rows[0].share_count } });
+    // Record WHO shared (audit + analytics): one ledger row per share event,
+    // same social_post_views table the feed ranking already aggregates —
+    // `source='share'` keeps it distinct from organic feed views.
+    await query(
+      `INSERT INTO social_post_views (post_id, author_id, viewer_id, source)
+       SELECT p.id, p.user_id, $2, 'share'
+       FROM social_posts p WHERE p.id = $1
+       ON CONFLICT DO NOTHING`,
+      [req.params.id, userId],
+    ).catch(() => {}); // ledger is advisory — never fail the share bump
+    // share_count rides BOTH flat and data-nested so every client spelling
+    // ({share_count} at the top level, or res.data.share_count) works.
+    const shareCount = Number(r.rows[0].share_count) || 0;
+    res.json({ success: true, share_count: shareCount, data: { share_count: shareCount } });
   } catch {
     res.status(500).json({ success: false, error: "Could not record share" });
   }
@@ -1774,6 +2391,7 @@ router.post("/posts/:id/repost", authenticateToken, checkSubscriptionStatus, upl
     let imageUrl: string | null = null;
     let videoUrl: string | null = null;
     let posterUrl: string | null = null;
+    let pendingReposter: Express.Multer.File | null = null;
     try {
       if (image) {
         const up = await uploadMediaBuffer({ buffer: image.buffer, originalname: image.originalname, mimeType: image.mimetype, folder: "social-media", userId });
@@ -1786,9 +2404,12 @@ router.post("/posts/:id/repost", authenticateToken, checkSubscriptionStatus, upl
       if (poster) {
         const up = await uploadMediaBuffer({ buffer: poster.buffer, originalname: poster.originalname, mimeType: poster.mimetype, folder: "social-media", userId });
         posterUrl = up.url;
-      } else if (videoUrl) {
-        posterUrl = await extractVideoPosterFrame(video.buffer).catch(() => null);
       }
+      // NOTE: no inline ffmpeg here — extraction ran synchronously before the
+      // response (up to ~90s) and its raw Buffer was stored AS poster_url
+      // (a [object Buffer] string in the DB). The frame now fills in the
+      // background after the repost row exists (filler below).
+      if (!posterUrl && videoUrl) pendingReposter = video;
     } catch (e: any) {
       console.error("repost media upload failed:", e?.message);
       return res.status(500).json({ success: false, error: "Could not store the media" });
@@ -1798,6 +2419,27 @@ router.post("/posts/:id/repost", authenticateToken, checkSubscriptionStatus, upl
       // Plain repost — allowed (X-style), commentary optional.
     }
 
+    // Sound + music-clip fields for the REPOST's own media (video reactions
+    // with an attached track): same contract as POST /posts — the sweep sends
+    // sound_url/sound_title/music_volume/video_volume + music_start_ms/
+    // music_duration_ms (clip_start_ms/clip_duration_ms alias spelling).
+    const repostSoundUrl = String(req.body?.sound_url ?? "").trim().slice(0, 2000) || null;
+    const repostSoundTitle = String(req.body?.sound_title ?? "").trim().slice(0, 200) || null;
+    const repostClampVolume = (v: any, d: number) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : d;
+    };
+    const repostMusicVolume =
+      req.body?.music_volume != null ? repostClampVolume(req.body.music_volume, 0.8) : null;
+    const repostVideoVolume =
+      req.body?.video_volume != null ? repostClampVolume(req.body.video_volume, 1.0) : null;
+    const parseRepostMs = (v: any): number | null => {
+      const n = Number(v);
+      return Number.isFinite(n) && n >= 0 && n <= 60 * 60 * 1000 ? Math.round(n) : null;
+    };
+    const repostMusicStartMs = parseRepostMs(req.body?.music_start_ms ?? req.body?.clip_start_ms ?? req.body?.sound_start_ms);
+    const repostMusicDurationMs = parseRepostMs(req.body?.music_duration_ms ?? req.body?.clip_duration_ms ?? req.body?.sound_duration_ms);
+
     const r = await query(
       `INSERT INTO social_posts (user_id, body, image_url, video_url, audience, repost_of_id)
        VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
@@ -1806,10 +2448,43 @@ router.post("/posts/:id/repost", authenticateToken, checkSubscriptionStatus, upl
     const post = r.rows[0];
     if (videoUrl || imageUrl) {
       await query(
-        `INSERT INTO social_post_media (post_id, media_type, url, poster_url, position)
-         VALUES ($1, $2, $3, $4, 0)`,
-        [post.id, videoUrl ? "video" : "image", videoUrl || imageUrl, posterUrl],
-      ).catch(() => {});
+        `INSERT INTO social_post_media (post_id, media_type, url, poster_url, position, sound_url, sound_title, music_volume, video_volume, music_start_ms, music_duration_ms, clip_start_ms, clip_duration_ms)
+         VALUES ($1, $2, $3, $4, 0, $5, $6, $7, $8, $9, $10, $11, $12)`,
+        [post.id, videoUrl ? "video" : "image", videoUrl || imageUrl, posterUrl, repostSoundUrl, repostSoundTitle, repostMusicVolume, repostVideoVolume, repostMusicStartMs, repostMusicDurationMs, repostMusicStartMs, repostMusicDurationMs],
+      ).catch(async () => {
+        // Cold deploy without the sound/clip columns yet — retry with the
+        // legacy column set so the media row itself still lands.
+        await query(
+          `INSERT INTO social_post_media (post_id, media_type, url, poster_url, position)
+           VALUES ($1, $2, $3, $4, 0)`,
+          [post.id, videoUrl ? "video" : "image", videoUrl || imageUrl, posterUrl],
+        ).catch(() => {});
+      });
+    }
+
+    // Background poster fill for video reposts (see pendingReposter above) —
+    // ffmpeg + upload run AFTER the response; rows patched when ready.
+    if (pendingReposter) {
+      const reposterFile = pendingReposter;
+      const reposterUserId = userId;
+      void (async () => {
+        try {
+          const frame = await extractVideoPosterFrame(reposterFile.buffer, { maxWidth: 720 });
+          if (!frame) return;
+          const up = await uploadMediaBuffer({
+            buffer: frame,
+            originalname: "repost-poster.jpg",
+            mimeType: "image/jpeg",
+            folder: "social-media",
+            userId: reposterUserId,
+          });
+          if (!up?.url) return;
+          await query(`UPDATE social_post_media SET poster_url = $2 WHERE post_id = $1 AND poster_url IS NULL`, [post.id, up.url]).catch(() => {});
+          await query(`UPDATE social_posts SET image_url = $2 WHERE id = $1 AND image_url IS NULL`, [post.id, up.url]).catch(() => {});
+        } catch (err: any) {
+          console.warn("repost async poster fill skipped:", err?.message);
+        }
+      })().catch(() => {});
     }
 
     if (orig.user_id !== userId) {
@@ -2057,6 +2732,9 @@ router.post("/polls/:id/vote", authenticateToken, async (req: AuthenticatedReque
           title: "New paid vote",
           message: `Someone voted on your paid poll (+₦${price.toLocaleString()} to your Vote Pocket)`,
           type: "social",
+          // Deep link: open the poll (was actionless → Home).
+          actionUrl: `/poll/${p.id}`,
+          metadata: { pollId: p.id },
         }).catch(() => {});
       }
       const votesRes = await query(
@@ -2721,6 +3399,20 @@ function shapeStory(row: any, extra: Record<string, unknown> = {}) {
     duration_seconds: row.duration_seconds,
     audience: row.audience,
     sound_id: row.sound_id ?? null,
+    // Story music (catalog tracks ride directly on the row — see schema).
+    sound_url: row.sound_url ?? null,
+    sound_title: row.sound_title ?? null,
+    music_volume: row.music_volume == null ? 0.8 : Number(row.music_volume),
+    video_volume: row.video_volume == null ? 1.0 : Number(row.video_volume),
+    // Music clip (chosen segment) — stored on the media row. All alias
+    // spellings (sound_*_ms legacy, music_*_ms, clip_*_ms) resolve to the
+    // canonical keys so viewers replay exactly the chosen window.
+    sound_start_ms: row.sound_start_ms == null ? null : Number(row.sound_start_ms),
+    sound_duration_ms: row.sound_duration_ms == null ? null : Number(row.sound_duration_ms),
+    music_start_ms: row.music_start_ms != null ? Number(row.music_start_ms) : row.sound_start_ms != null ? Number(row.sound_start_ms) : null,
+    music_duration_ms: row.music_duration_ms != null ? Number(row.music_duration_ms) : row.sound_duration_ms != null ? Number(row.sound_duration_ms) : null,
+    clip_start_ms: row.clip_start_ms != null ? Number(row.clip_start_ms) : row.music_start_ms != null ? Number(row.music_start_ms) : row.sound_start_ms != null ? Number(row.sound_start_ms) : null,
+    clip_duration_ms: row.clip_duration_ms != null ? Number(row.clip_duration_ms) : row.music_duration_ms != null ? Number(row.music_duration_ms) : row.sound_duration_ms != null ? Number(row.sound_duration_ms) : null,
     view_count: Number(row.view_count) || 0,
     like_count: Number(row.like_count) || 0,
     viewed_by_me: !!row.viewed_by_me,
@@ -2732,6 +3424,36 @@ function shapeStory(row: any, extra: Record<string, unknown> = {}) {
 }
 
 const STORY_MAX_MEDIA_BYTES = 200 * 1024 * 1024;
+
+// Story music self-heal — the music columns are created by the schema
+// bootstrap (schema.ts, same statements copied below), but a deploy whose DB
+// has not applied that migration yet would crash EVERY story INSERT with
+// 42703 (undefined_column) → generic 500 "Could not add your story". When we
+// see that exact error we ALTER the table in place and retry once, so stories
+// keep landing while the migration catches up.
+const STORY_MUSIC_COLUMN_DDL = [
+  `ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS sound_url TEXT`,
+  `ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS sound_title VARCHAR(200)`,
+  `ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS music_volume DOUBLE PRECISION DEFAULT 0.8`,
+  `ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS video_volume DOUBLE PRECISION DEFAULT 1.0`,
+  // Music-clip segment — chosen part of the attached track. All
+  // alias spellings (sound_*_ms legacy, music_*_ms, clip_*_ms).
+  `ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS sound_start_ms INTEGER`,
+  `ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS sound_duration_ms INTEGER`,
+  `ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS music_start_ms INT`,
+  `ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS music_duration_ms INT`,
+  `ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS clip_start_ms INT`,
+  `ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS clip_duration_ms INT`,
+  // Defensive: sound_id ships in the CREATE TABLE, but very old deployed
+  // tables predate it — include it so the retry below cannot 42703 either.
+  `ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS sound_id UUID`,
+];
+let storyMusicColumnsHealed = false;
+async function ensureStoryMusicColumns(): Promise<void> {
+  if (storyMusicColumnsHealed) return; // idempotent DDL, run once per process
+  for (const ddl of STORY_MUSIC_COLUMN_DDL) await query(ddl);
+  storyMusicColumnsHealed = true;
+}
 
 /**
  * POST /social/stories — create a story (multipart: image | video | poster,
@@ -2753,6 +3475,40 @@ router.post("/stories", authenticateToken, checkSubscriptionStatus, upload.field
     const textAlign = ["left", "center", "right"].includes(req.body?.text_align) ? req.body.text_align : "center";
     const audience = ["public", "followers"].includes(req.body?.audience) ? req.body.audience : "public";
     const durationSeconds = Math.min(60, Math.max(3, Number(req.body?.duration_seconds) || 7));
+    // Story music — the composer sends the picked track (catalog tracks have
+    // no social_sounds row, so the stream URL + title + mix volumes ride on
+    // the story row itself; server sounds keep using sound_id).
+    const storySoundUrl = String(req.body?.sound_url ?? "").trim().slice(0, 2000) || null;
+    const storySoundTitle = String(req.body?.sound_title ?? "").trim().slice(0, 200) || null;
+    const clampVolume = (v: any, d: number) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : d;
+    };
+    const musicVolume = clampVolume(req.body?.music_volume, 0.8);
+    const videoVolume = clampVolume(req.body?.video_volume, 1.0);
+    // MUSIC CLIP SEGMENT (MusicClipSheet) — the part of the track the author
+    // picked, persisted so viewers replay exactly that window. Clients send
+    // music_start_ms/music_duration_ms; clip_start_ms/clip_duration_ms is the
+    // alias spelling. Both column spellings are populated identically so any
+    // reader gets the segment.
+    const parseStoryMs = (v: any): number | null => {
+      const n = Number(v);
+      return Number.isFinite(n) && n >= 0 && n <= 60 * 60 * 1000 ? Math.round(n) : null;
+    };
+    const storyMusicStartMs = parseStoryMs(req.body?.music_start_ms ?? req.body?.clip_start_ms ?? req.body?.sound_start_ms);
+    const storyMusicDurationMs = parseStoryMs(req.body?.music_duration_ms ?? req.body?.clip_duration_ms ?? req.body?.sound_duration_ms);
+    // Server sounds ("Use this sound" flow): persist sound_id ONLY when it
+    // references a real social_sounds row — otherwise it stays null and the
+    // catalog URL/title above carry the audio.
+    const requestedStorySoundId = String(req.body?.sound_id ?? "").trim();
+    let storySoundId: string | null = null;
+    if (requestedStorySoundId) {
+      const s = await query(
+        `SELECT id FROM social_sounds WHERE id = $1 AND status = 'active'`,
+        [requestedStorySoundId],
+      ).catch(() => ({ rows: [] as any[] }));
+      if (s.rows.length) storySoundId = s.rows[0].id;
+    }
 
     let mediaType = "text";
     let mediaUrl: string | null = null;
@@ -2778,11 +3534,22 @@ router.post("/stories", authenticateToken, checkSubscriptionStatus, upload.field
     }
     if (mediaType === "text" && !caption) return res.status(400).json({ success: false, error: "Write a caption or attach a photo/video" });
 
-    const r = await query(
-      `INSERT INTO social_stories (user_id, media_type, media_url, poster_url, caption, background_color, text_color, font, text_align, duration_seconds, audience)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
-      [userId, mediaType, mediaUrl, posterUrl, caption, backgroundColor, mediaType === "text" ? textColor : null, mediaType === "text" ? font : "default", mediaType === "text" ? textAlign : "center", mediaType === "video" ? Math.max(durationSeconds, 7) : durationSeconds, audience],
-    );
+    const insertStory = () =>
+      query(
+        `INSERT INTO social_stories (user_id, media_type, media_url, poster_url, caption, background_color, text_color, font, text_align, duration_seconds, audience, sound_id, sound_url, sound_title, music_volume, video_volume, music_start_ms, music_duration_ms, clip_start_ms, clip_duration_ms)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20) RETURNING *`,
+        [userId, mediaType, mediaUrl, posterUrl, caption, backgroundColor, mediaType === "text" ? textColor : null, mediaType === "text" ? font : "default", mediaType === "text" ? textAlign : "center", mediaType === "video" ? Math.max(durationSeconds, 7) : durationSeconds, audience, storySoundId, storySoundUrl, storySoundTitle, musicVolume, videoVolume, storyMusicStartMs, storyMusicDurationMs, storyMusicStartMs, storyMusicDurationMs],
+      );
+    let r;
+    try {
+      r = await insertStory();
+    } catch (e: any) {
+      if (e?.code !== "42703") throw e; // undefined_column → self-heal below
+      // Deployed DB predates the story-music columns: ALTER them in (same
+      // statements as the schema bootstrap) then retry the INSERT once.
+      await ensureStoryMusicColumns();
+      r = await insertStory();
+    }
     const u = await query(`SELECT name, avatar_url FROM users WHERE id = $1`, [userId]);
     res.status(201).json({
       success: true,
@@ -2790,8 +3557,8 @@ router.post("/stories", authenticateToken, checkSubscriptionStatus, upload.field
       message: "Story added",
     });
   } catch (e: any) {
-    console.error("social/stories create error:", e?.message);
-    res.status(500).json({ success: false, error: "Could not add your story" });
+    console.error("social/stories create error:", e?.message, "| code:", e?.code, "| detail:", e?.detail);
+    res.status(500).json({ success: false, error: "Could not add your story", code: e?.code || "story_create_failed" });
   }
 });
 
@@ -3049,10 +3816,24 @@ router.get("/sounds/:id", authenticateToken, checkSubscriptionStatus, async (req
 
     const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 30));
     const cursor = req.query.cursor ? new Date(String(req.query.cursor)) : null;
-    const params: any[] = [req.params.id, limit + 1];
+    // ONE param array, built in the exact order the SQL consumes it:
+    //   $1 sound id, $2 viewer (audience + follower EXISTS), optional $3 cursor,
+    //   and the LIMIT value ALWAYS appended LAST so `LIMIT $n` binds it
+    //   correctly on both paths.
+    // (HISTORY 1: two arrays drifted apart and the hardcoded LIMIT $2 bound the
+    // viewer UUID → 42883 on every request, found in production 2026-11-07.
+    // HISTORY 2: the first patch kept the limit at index 3 but wrote
+    // `LIMIT $${params.length + 1}` — on the NO-CURSOR path that referenced $4
+    // with only three bound params, so the sound page STILL 500'd
+    // ("bind message supplies 3 parameters..."). The limit must be pushed last
+    // and referenced as $${params.length}.)
+    const params: any[] = [req.params.id, userId];
     let where = `m.sound_id = $1 AND p.status = 'active' AND (p.audience = 'public' OR p.user_id = $2)`;
-    params.push(userId);
-    if (cursor && !isNaN(cursor.getTime())) { where += ` AND p.created_at < $${params.length + 1}`; params.push(cursor.toISOString()); }
+    if (cursor && !isNaN(cursor.getTime())) {
+      params.push(cursor.toISOString());
+      where += ` AND p.created_at < $${params.length}`;
+    }
+    params.push(limit + 1);
     const usersRes = await query(
       `SELECT DISTINCT ON (p.user_id, p.id) p.id AS post_id, p.user_id, p.body, p.video_url, p.image_url, p.created_at,
               u.name, u.avatar_url, u.username,
@@ -3065,8 +3846,8 @@ router.get("/sounds/:id", authenticateToken, checkSubscriptionStatus, async (req
        JOIN users u ON u.id = p.user_id
        WHERE ${where}
        ORDER BY p.user_id, p.id, p.created_at DESC
-       LIMIT $${2}`,
-      [req.params.id, userId, limit + 1],
+       LIMIT $${params.length}`,
+      params,
     );
     // Distinct-on returns per-author latest; re-sort newest first + paginate.
     let users = usersRes.rows.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
@@ -3170,12 +3951,24 @@ router.get("/tags/:tag/posts", authenticateToken, checkSubscriptionStatus, async
         mediaByPost.set(String(row.post_id), list);
       }
     }
+    // Follow state per author (batched, one query) — tag-feed cards must not
+    // reset the Follow button to "Follow" for accounts the viewer follows.
+    const tagFollowSet = new Set<string>();
+    try {
+      const tagFollowRes = await query(
+        `SELECT following_id FROM social_follows WHERE follower_id = $1 AND following_id = ANY($2::uuid[])`,
+        [userId, [...new Set(postsRes.rows.map((r) => String(r.user_id)))]],
+      );
+      for (const row of tagFollowRes.rows) tagFollowSet.add(String(row.following_id));
+    } catch { /* cosmetic */ }
     const items = postsRes.rows.map((p) => ({
       kind: "post", id: p.id,
       author: {
         id: p.user_id, name: p.author_name, photo: p.author_photo, username: p.author_username,
         is_verified: !!p.author_verified, is_private: p.account_privacy === "private",
-        viewer_follow_status: p.user_id === userId ? "self" : "none",
+        viewer_follow_status: p.user_id === userId ? "self" : tagFollowSet.has(String(p.user_id)) ? "following" : "none",
+        is_following: p.user_id !== userId && tagFollowSet.has(String(p.user_id)),
+        is_followed_by_me: p.user_id !== userId && tagFollowSet.has(String(p.user_id)),
       },
       body: p.body, content: p.body, message: p.body,
       image_url: p.image_url, video_url: p.video_url,

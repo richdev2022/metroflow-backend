@@ -3,6 +3,7 @@ import multer from "multer";
 import { query } from "../../../db";
 import { AuthenticatedRequest, authenticateToken } from "../../../middleware/auth";
 import { uploadMediaBuffer } from "../../../services/media-upload";
+import { extractVideoPosterFrame } from "../../../services/video-thumbnail";
 
 /**
  * SOCIAL GROUPS & PAGES — Facebook-style communities, end to end.
@@ -177,10 +178,71 @@ async function createCommunityPost(req: AuthenticatedRequest, res: any, opts: { 
     return res.status(400).json({ success: false, error: "Post is too long (max 5000 characters)" });
   }
 
+  // FEED PARITY (POST /social/posts): server-side poster fill for videos that
+  // arrived without a client-captured frame (mobile composer) — best-effort
+  // per video, never fails the post.
+  {
+    const videoRowIdx: number[] = [];
+    mediaRows.forEach((m, i) => { if (m.media_type === "video") videoRowIdx.push(i); });
+    for (let v = 0; v < videoRowIdx.length && v < videoFiles.length; v++) {
+      const row = mediaRows[videoRowIdx[v]];
+      if (row.poster_url) continue;
+      try {
+        const frame = await extractVideoPosterFrame(videoFiles[v].buffer, { maxWidth: 720 });
+        if (frame) {
+          const up = await uploadMediaBuffer({
+            buffer: frame,
+            originalname: `poster-${v}.jpg`,
+            mimeType: "image/jpeg",
+            folder: "social-media",
+            userId,
+          });
+          if (up?.url) row.poster_url = up.url;
+        }
+      } catch (err: any) {
+        console.warn("group/page post server-side poster extraction skipped:", err?.message);
+      }
+    }
+    // Mirror a server-extracted poster to image_url so og:image/share cards
+    // for video-only community posts are never blank.
+    if (!imageUrl) {
+      const firstVideoWithPoster = mediaRows.find((m) => m.media_type === "video" && m.poster_url);
+      if (firstVideoWithPoster?.poster_url) imageUrl = firstVideoWithPoster.poster_url;
+    }
+  }
+
+  // FEED PARITY: music attachment (catalog track or server sound) rides on
+  // the media rows exactly like /social/posts — group/page composers send the
+  // same fields, so a group post with a soundtrack plays everywhere.
+  const soundId = String(req.body?.sound_id || "").trim() || null;
+  const soundUrl = String(req.body?.sound_url || "").trim() || null;
+  const soundTitle = String(req.body?.sound_title || "").trim() || null;
+  const musicVolume = req.body?.music_volume != null && Number.isFinite(Number(req.body.music_volume))
+    ? Math.min(1, Math.max(0, Number(req.body.music_volume))) : null;
+  const videoVolume = req.body?.video_volume != null && Number.isFinite(Number(req.body.video_volume))
+    ? Math.min(1, Math.max(0, Number(req.body.video_volume))) : null;
+  const hasMusic = Boolean(soundId || (soundUrl && soundTitle));
+
+  // Audience parity — groups/pages post publicly today; a private group may
+  // request 'followers' and the feed filter honours the column already.
+  const audience = String(req.body?.audience || "public").toLowerCase() === "followers" ? "followers" : "public";
+
+  // FEED PARITY: rich text styling for TEXT-ONLY posts (same contract as
+  // POST /social/posts — bare-hex color + font/align enums + background
+  // solid/gradient). Ignored for posts that carry media.
+  const rawPostTextColor = String(req.body?.text_color ?? "").replace(/^#/, "").trim();
+  const postTextColor = /^[0-9a-fA-F]{3,8}$/.test(rawPostTextColor) ? rawPostTextColor.slice(0, 20) : null;
+  const postFont = ["default", "playfair", "mono", "hand", "impact", "round"].includes(req.body?.font) ? req.body.font : "default";
+  const postTextAlign = ["left", "center", "right"].includes(req.body?.text_align) ? req.body.text_align : "center";
+  const rawPostBg = String(req.body?.background_color ?? "").replace(/^#/, "").trim();
+  const postBgValid = /^(?:[0-9a-fA-F]{3,8})(?:,(?:[0-9a-fA-F]{3,8}))?$/.test(rawPostBg);
+  const postBackgroundColor = postBgValid ? rawPostBg.slice(0, 64) : null;
+  const isTextOnly = mediaRows.length === 0;
+
   const r = await query(
-    `INSERT INTO social_posts (user_id, body, image_url, video_url, audience, group_id, page_id)
-     VALUES ($1,$2,$3,$4,'public',$5,$6) RETURNING *`,
-    [userId, body, imageUrl, videoUrl, opts.groupId || null, opts.pageId || null],
+    `INSERT INTO social_posts (user_id, body, image_url, video_url, audience, group_id, page_id, text_color, font, text_align, background_color)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+    [userId, body, imageUrl, videoUrl, audience, opts.groupId || null, opts.pageId || null, isTextOnly ? postTextColor : null, isTextOnly ? postFont : "default", isTextOnly ? postTextAlign : "center", isTextOnly ? postBackgroundColor : null],
   );
   const postId = r.rows[0].id;
   const savedMedia: Array<{ media_type: string; url: string | null; poster_url: string | null }> = [];
@@ -188,11 +250,58 @@ async function createCommunityPost(req: AuthenticatedRequest, res: any, opts: { 
     const m = mediaRows[i];
     if (!m.url) continue;
     await query(
-      `INSERT INTO social_post_media (post_id, media_type, url, poster_url, position) VALUES ($1,$2,$3,$4,$5)`,
-      [postId, m.media_type, m.url, m.poster_url, i],
+      `INSERT INTO social_post_media (post_id, media_type, url, poster_url, position, sound_id, sound_url, sound_title, music_volume, video_volume)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+      [
+        postId, m.media_type, m.url, m.poster_url, i,
+        // Music rides the first VIDEO row (feed behaviour); a music-only
+        // (text + track) post attaches it to the first media row of any type.
+        i === 0 ? soundId : null,
+        i === 0 ? soundUrl : null,
+        i === 0 ? soundTitle : null,
+        i === 0 ? musicVolume : null,
+        i === 0 ? videoVolume : null,
+      ],
     ).catch(() => {});
     savedMedia.push({ media_type: m.media_type, url: m.url, poster_url: m.poster_url });
   }
+
+  // Sound bookkeeping (feed parity, best-effort — never fails the post):
+  //  · Using an existing server sound → use_count++ (social proof).
+  //  · Video post with NO sound → mint the ORIGINAL sound from this post so
+  //    the author owns the audio and "Use this sound" appears for others.
+  try {
+    if (soundId) {
+      await query(
+        `UPDATE social_sounds SET use_count = use_count + 1, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+        [soundId],
+      ).catch(() => {});
+    } else if (!hasMusic) {
+      const firstVideo = savedMedia.find((m) => m.media_type === "video");
+      if (firstVideo) {
+        const ownerName = await query(`SELECT name FROM users WHERE id = $1`, [userId]);
+        const minted = await query(
+          `INSERT INTO social_sounds (owner_id, title, source_post_id, source_media_url, source_poster_url)
+           VALUES ($1,$2,$3,$4,$5) RETURNING id`,
+          [userId, `Original sound — ${ownerName.rows[0]?.name || "Metricorex user"}`, postId, firstVideo.url, firstVideo.poster_url],
+        ).catch(() => ({ rows: [] as any[] }));
+        if (minted.rows.length) {
+          await query(`UPDATE social_post_media SET sound_id = $1 WHERE post_id = $2 AND media_type = 'video'`, [minted.rows[0].id, postId]).catch(() => {});
+        }
+      }
+    }
+  } catch (e: any) {
+    console.warn("group/page post sound attach skipped:", e?.message);
+  }
+
+  // FEED PARITY: hashtags extracted from the body power the tag feed.
+  const tagMatches = body.match(/#([\p{L}\p{N}_]{1,60})/gu) || [];
+  const cleanTags = [...new Set(tagMatches.map((t) => t.slice(1).toLowerCase()).filter((t: string) => t.length >= 1))].slice(0, 20);
+  for (const tag of cleanTags) {
+    await query(
+      `INSERT INTO social_post_tags (post_id, tag) VALUES ($1,$2) ON CONFLICT (post_id, tag) DO NOTHING`,
+      [postId, tag],
+    ).catch(() => {});  }
 
   const author = opts.authorAsPage || { id: userId, name: (await query(`SELECT name, avatar_url FROM users WHERE id = $1`, [userId])).rows[0]?.name, photo: null };
   return res.status(201).json({
@@ -267,19 +376,34 @@ async function listCommunityPosts(container: { groupId?: string; pageId?: string
     created_at: p.created_at,
   }));
 
-  // Media carousels (batched).
+  // Media carousels (batched) — WITH the sound fields so music attached by
+  // the group/page composers plays in the community feed (web + mobile read
+  // sound_url/sound_title/music_volume off the media rows, same as the main
+  // feed).
   const ids = items.map((i: any) => i.id);
   if (ids.length) {
     try {
       const mediaRes = await query(
-        `SELECT post_id, media_type, url, poster_url FROM social_post_media
+        `SELECT post_id, media_type, url, poster_url, sound_id,
+                COALESCE(s.title, m.sound_title) AS sound_title,
+                s.audio_url AS sound_audio_url, m.sound_url, m.music_volume, m.video_volume
+         FROM social_post_media m
+         LEFT JOIN social_sounds s ON s.id = m.sound_id
          WHERE post_id = ANY($1::uuid[]) ORDER BY post_id, position, created_at`,
         [ids],
       );
       const byPost = new Map<string, any[]>();
       for (const row of mediaRes.rows) {
         const list = byPost.get(String(row.post_id)) || [];
-        list.push({ media_type: row.media_type, url: row.url, poster_url: row.poster_url || null });
+        list.push({
+          media_type: row.media_type, url: row.url, poster_url: row.poster_url || null,
+          sound_id: row.sound_id || null,
+          sound_title: row.sound_title || null,
+          sound_audio_url: row.sound_audio_url || null,
+          sound_url: row.sound_url || null,
+          music_volume: row.music_volume == null ? null : Number(row.music_volume),
+          video_volume: row.video_volume == null ? null : Number(row.video_volume),
+        });
         byPost.set(String(row.post_id), list);
       }
       for (const item of items) {
@@ -287,6 +411,13 @@ async function listCommunityPosts(container: { groupId?: string; pageId?: string
           item.image_url ? { media_type: "image", url: item.image_url, poster_url: null } : null,
           item.video_url ? { media_type: "video", url: item.video_url, poster_url: null } : null,
         ].filter(Boolean);
+        // TikTok-style sound attribution for the community card's sound strip.
+        const m = (item.media || []).find((x: any) => x.sound_id) || (item.media || []).find((x: any) => x.sound_url && x.sound_title);
+        if (m) {
+          item.sound = m.sound_id
+            ? { id: m.sound_id, title: m.sound_title, audio_url: m.sound_audio_url, owner_id: null }
+            : { id: null, title: m.sound_title, audio_url: m.sound_url, source: "catalog" };
+        }
       }
     } catch { /* legacy columns still render */ }
   }

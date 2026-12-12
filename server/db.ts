@@ -266,6 +266,7 @@ async function ensureBaseSchemaTables() {
       last_login TIMESTAMP,
       auth_provider VARCHAR(50) DEFAULT 'local',
       google_id VARCHAR(255),
+      apple_id VARCHAR(255),
       avatar_url TEXT,
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -347,7 +348,9 @@ const EXPECTED_TABLES = [
   "comments",
   "epics",
   "fee_configurations",
+  "goal_cheers",
   "ideas",
+  "live_shop_items",
   "invitation_tokens",
   "login_attempts",
   "meeting_attendees",
@@ -358,11 +361,17 @@ const EXPECTED_TABLES = [
   "payroll_adjustments",
   "platform_admins",
   "platform_wallet",
+  "pot_contributions",
+  "pots",
   "pricing_plans",
   "product_documentation",
   "product_documentation_jobs",
   "recordings",
+  "roundup_ledger",
+  "roundup_settings",
   "settlements",
+  "split_participants",
+  "splits",
   "squad_webhooks",
   "system_settings",
   "task_assignments",
@@ -443,6 +452,7 @@ const EXPECTED_COLUMNS: Record<string, string[]> = {
     "otp_expires_at",
     "auth_provider",
     "google_id",
+    "apple_id",
     "avatar_url",
     "failed_login_attempts",
     "locked_until",
@@ -501,6 +511,7 @@ export async function verifySchema(): Promise<string[]> {
           const heal: Record<string, string> = {
             "users.auth_provider": `ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_provider VARCHAR(50) DEFAULT 'local'`,
             "users.google_id": `ALTER TABLE users ADD COLUMN IF NOT EXISTS google_id VARCHAR(255)`,
+            "users.apple_id": `ALTER TABLE users ADD COLUMN IF NOT EXISTS apple_id VARCHAR(255)`,
             "users.avatar_url": `ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url TEXT`,
           };
           for (const col of missingColumns) {
@@ -643,6 +654,10 @@ export async function initializeDatabase() {
     // Add transaction PIN and OTP toggle columns
     await query(`ALTER TABLE businesses ADD COLUMN IF NOT EXISTS transaction_pin_hash VARCHAR(255)`);
     await query(`ALTER TABLE businesses ADD COLUMN IF NOT EXISTS otp_enabled BOOLEAN DEFAULT TRUE`);
+    // PER-USER TRANSACTION OTP TOGGLE: personal accounts (business_id IS NULL)
+    // have no businesses row to hold the flag, so the transfer/sell-OTP toggle
+    // lives on the USER row. GET/PUT /settings/otp-enabled branch on it.
+    await query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS otp_enabled BOOLEAN NOT NULL DEFAULT FALSE`);
 
     // User-configurable display timezone (IANA name) for date/time rendering
     await query(`ALTER TABLE businesses ADD COLUMN IF NOT EXISTS timezone TEXT NOT NULL DEFAULT 'UTC'`);
@@ -813,6 +828,7 @@ export async function initializeDatabase() {
         last_login TIMESTAMP,
         auth_provider VARCHAR(50) DEFAULT 'local',
         google_id VARCHAR(255),
+        apple_id VARCHAR(255),
         avatar_url TEXT,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -1149,10 +1165,97 @@ export async function initializeDatabase() {
     await query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_provider VARCHAR(50) DEFAULT 'local'`);
     await query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS google_id VARCHAR(255)`);
     await query(`CREATE INDEX IF NOT EXISTS idx_users_google_id ON users(google_id)`);
+    // Apple Sign-In column (Guideline 4.8 — POST /auth/apple finds users by
+    // the verified Apple subject).
+    await query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS apple_id VARCHAR(255)`);
+    await query(`CREATE INDEX IF NOT EXISTS idx_users_apple_id ON users(apple_id)`);
     // Profile completion (first-login personal profile for invited team members)
     await query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_completed BOOLEAN DEFAULT FALSE`);
     await query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_prompt_dismissed BOOLEAN DEFAULT FALSE`);
     await query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS phone_verified BOOLEAN DEFAULT FALSE`);
+
+    // ------------------------------------------------------------------
+    // Seed the App Review demo BUSINESS account (App Store Guideline 2.1).
+    // Apple's reviewer logs into the business app with:
+    //   sunday@metricorex.com / Password@123
+    // The account MUST be a `users` row (that is the table /auth/login
+    // authenticates against) attached to a real `businesses` row — the
+    // platform_admins seed above does NOT satisfy app login.
+    // Idempotent + self-healing on every boot:
+    //   • account missing  -> creates the demo business + admin user
+    //   • account existing -> forces the demo password, verifies the email,
+    //     clears any OTP gate and login lockout so App Review NEVER fails.
+    // ------------------------------------------------------------------
+    try {
+      const demoEmail = "sunday@metricorex.com";
+      const demoPassword = "Password@123";
+      const demoUserRow = await query(
+        `SELECT id, business_id FROM users WHERE email = $1 LIMIT 1`,
+        [demoEmail],
+      );
+      if (demoUserRow.rows.length === 0) {
+        const bizRow = await query(
+          `SELECT id FROM businesses WHERE email = $1 LIMIT 1`,
+          [demoEmail],
+        );
+        let demoBizId: string;
+        if (bizRow.rows.length > 0) {
+          demoBizId = bizRow.rows[0].id as string;
+        } else {
+          demoBizId = "biz-demo-metricorex";
+          const demoPlan = await query(`SELECT id FROM pricing_plans LIMIT 1`);
+          await query(
+            `INSERT INTO businesses (id, name, email, industry, plan_id)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (id) DO NOTHING`,
+            [
+              demoBizId,
+              "Metricorex Demo",
+              demoEmail,
+              "Technology",
+              (demoPlan.rows[0] as { id?: string } | undefined)?.id ?? null,
+            ],
+          );
+        }
+        const demoHash = await hashPassword(demoPassword);
+        await query(
+          `INSERT INTO users
+             (business_id, email, password_hash, name, role, status,
+              email_verified, verified_at, auth_provider, profile_completed,
+              kyc_status, bvn_status, nin_status, phone_verified)
+           VALUES ($1, $2, $3, $4, 'admin', 'active', TRUE, CURRENT_TIMESTAMP, 'local', TRUE,
+                   'verified', 'verified', 'verified', TRUE)
+           ON CONFLICT DO NOTHING`,
+          [demoBizId, demoEmail, demoHash, "Sunday Demo"],
+        );
+        console.log("Seeded App Review demo business account (sunday@metricorex.com)");
+      } else {
+        const demoHash = await hashPassword(demoPassword);
+        await query(
+          `UPDATE users
+             SET password_hash = $1,
+                 email_verified = TRUE,
+                 verified_at = COALESCE(verified_at, CURRENT_TIMESTAMP),
+                 otp_code = NULL,
+                 otp_expires_at = NULL,
+                 status = 'active',
+                 failed_login_attempts = 0,
+                 locked_until = NULL,
+                 kyc_status = 'verified',
+                 bvn_status = 'verified',
+                 nin_status = 'verified',
+                 phone_verified = TRUE
+           WHERE email = $2`,
+          [demoHash, demoEmail],
+        );
+        console.log("Demo business account healed (password/verification/lockout reset)");
+      }
+    } catch (demoSeedErr) {
+      console.warn(
+        "Demo business account seed skipped:",
+        demoSeedErr instanceof Error ? demoSeedErr.message : demoSeedErr,
+      );
+    }
     
     // Create audit logs table
     await query(`

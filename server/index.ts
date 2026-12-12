@@ -49,6 +49,7 @@ let sentryInitialized = !!process.env.SENTRY_DSN;
   import adminPrestmitRouter from "./routes/admin_prestmit";
   import adminProvidersRouter from "./routes/admin_providers";
   import adminGiftcardRoutingRouter from "./routes/admin_giftcard_routing";
+  import adminLiquidityRouter from "./routes/admin_liquidity";
   import adminVirtualcardsRouter from "./routes/admin_virtualcards";
   import personalProductsAdminRouter from "./features/personal/admin";
 import {
@@ -473,6 +474,27 @@ export async function createServer() {
         }
       } catch (error: any) {
         logger.error("Crypto deposit poller error:", error?.message);
+      }
+    });
+
+    // Provider Liquidity watch — every 15 minutes, forecast each provider
+    // wallet's runway from live balances + transaction velocity and alert the
+    // reconciliation officers (console bell + toasts + email + optional FCM)
+    // BEFORE a dry float starts failing live transactions. Idempotent within
+    // the configured alert cooldown; a dry-run when alerting is disabled.
+    cron.schedule("*/15 * * * *", async () => {
+      if (!isDbReady) return;
+      try {
+        const { runLiquidityAlertCheck } = await import("./services/liquidity");
+        const result = await runLiquidityAlertCheck({ reason: "cron" });
+        if (result.actions.length > 0) {
+          logger.warn(
+            `[Liquidity] ${result.actions.length} provider wallet(s) need pre-funding — ` +
+              `${result.notifications_created} alert(s) raised, ${result.emails_sent} email(s), ${result.pushes_sent} push(es)`,
+          );
+        }
+      } catch (error) {
+        logger.error("Liquidity cron error:", error);
       }
     });
   }
@@ -1097,6 +1119,9 @@ export async function createServer() {
   // "Provider's Balance" treasury desk — provider wallets, history, low-
   // balance thresholds and the per-app "Coming soon" feature toggles.
   mainRouter.use("/admin/personal/providers", adminProvidersRouter);
+  // Provider Liquidity desk — pre-funding forecasts (burn rate, days of cover,
+  // suggested top-up per provider wallet) + reconciliation-officer alerting.
+  mainRouter.use("/admin/personal/liquidity", adminLiquidityRouter);
   // Virtual Card Management — all cards, KYC queue, fee knobs + rate override.
   mainRouter.use("/admin/personal/virtualcards", adminVirtualcardsRouter);
   mainRouter.use("/admin/personal", personalProductsAdminRouter);

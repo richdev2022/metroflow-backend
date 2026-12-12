@@ -62,6 +62,18 @@ const API_KEY = (process.env.PRESTMIT_API_KEY || "").trim();
 const API_SECRET = (process.env.PRESTMIT_API_SECRET || "").trim();
 
 /**
+ * unlike Sogo (dynamic reads), Prestmit keys were historically captured at
+ * module load — env-override.ts may mutate process.env AFTER imports, which
+ * left the client with stale/empty credentials. Resolve dynamically now.
+ */
+function currentApiKey(): string {
+  return (process.env.PRESTMIT_API_KEY || API_KEY || "").trim();
+}
+function currentApiSecret(): string {
+  return (process.env.PRESTMIT_API_SECRET || API_SECRET || "").trim();
+}
+
+/**
  * "sandbox" | "live" | "unknown" — inferred from the API key prefix.
  * Prestmit enforces key/env pairing (a key_dev_ key is rejected by the live
  * host with 401 "Unauthenticated." and vice versa), so the prefix is the
@@ -95,7 +107,7 @@ function resolveBaseUrl(): string {
 }
 
 export function isPrestmitConfigured(): boolean {
-  return !!(API_KEY && API_SECRET);
+  return !!(currentApiKey() && currentApiSecret());
 }
 
 export function isPrestmitSandbox(): boolean {
@@ -135,7 +147,7 @@ function client(): AxiosInstance {
     baseURL: resolveBaseUrl(),
     timeout: 60_000,
     headers: {
-      "API-KEY": API_KEY,
+      "API-KEY": currentApiKey(),
       Accept: "application/json",
       "User-Agent": "Metricorex/1.0",
     },
@@ -147,7 +159,7 @@ function client(): AxiosInstance {
 // ---------------------------------------------------------------------------
 
 function apiHash(payload: string): string {
-  return crypto.createHmac("sha256", API_SECRET).update(payload, "utf8").digest("hex");
+  return crypto.createHmac("sha256", currentApiSecret()).update(payload, "utf8").digest("hex");
 }
 
 /** Drop empty/undefined values the same way the SDK does before hashing GETs. */
@@ -174,7 +186,7 @@ export async function prestmitGet<T = any>(path: string, params: Record<string, 
   const qs = JSON.stringify(cleaned);
   const res = await client().get(path, {
     params: cleaned,
-    headers: { "API-Hash": apiHash(`${API_KEY}:${qs}`) },
+    headers: { "API-Hash": apiHash(`${currentApiKey()}:${qs}`) },
   });
   return res?.data;
 }
@@ -183,7 +195,7 @@ export async function prestmitGet<T = any>(path: string, params: Record<string, 
 export async function prestmitPost<T = any>(path: string, body: Record<string, any> = {}): Promise<T> {
   const bodyStr = JSON.stringify(body ?? {});
   const res = await client().post(path, bodyStr, {
-    headers: { "Content-Type": "application/json", "API-Hash": apiHash(`${API_KEY}:${bodyStr}`) },
+    headers: { "Content-Type": "application/json", "API-Hash": apiHash(`${currentApiKey()}:${bodyStr}`) },
     timeout: 120_000,
     maxBodyLength: Infinity,
   });
@@ -208,7 +220,7 @@ export async function prestmitPostMultipart<T = any>(
   attachments: Array<{ buffer: Buffer; filename: string; contentType?: string }> = [],
 ): Promise<T> {
   if (!isPrestmitConfigured()) throw new Error("Prestmit is not configured");
-  const hashPayload = `${API_KEY}:${JSON.stringify(body)}`;
+  const hashPayload = `${currentApiKey()}:${JSON.stringify(body)}`;
   const form = new FormData();
   for (const [k, v] of Object.entries(body)) {
     form.append(k, String(v));
@@ -221,7 +233,7 @@ export async function prestmitPostMultipart<T = any>(
   }
   const res = await axios.post(`${resolveBaseUrl()}${path}`, form, {
     headers: {
-      "API-KEY": API_KEY,
+      "API-KEY": currentApiKey(),
       Accept: "application/json",
       "API-Hash": apiHash(hashPayload),
       ...form.getHeaders(),
@@ -419,11 +431,12 @@ export async function buyConfigV2(): Promise<any> {
 }
 
 /** Paginated buyable catalogue (sku, min/max price, currency, regions). */
-export async function fetchBuyableGiftcards(params: { currencyCode?: string; page?: number; perPage?: number } = {}): Promise<any> {
+export async function fetchBuyableGiftcards(params: { currencyCode?: string; page?: number; perPage?: number; title?: string } = {}): Promise<any> {
   const body = await prestmitGet<any>("/giftcard-trade/buy/fetch-buyable-giftcards", {
     currencyCode: params.currencyCode,
     page: params.page || 1,
     perPage: Math.min(Math.max(params.perPage || 25, 1), 25),
+    title: params.title || undefined,
   });
   return body || {};
 }

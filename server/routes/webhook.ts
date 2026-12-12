@@ -12,9 +12,62 @@ import crypto from "crypto";
 import { sendTransactionAlert } from "../services/email";
 import { createNotification } from "../services/notifications";
 import { reverseFailedTransfer } from "../services/transfer";
+import { reconcileWithdrawalByTransferReference } from "../features/personal/split-pot-wallets";
 import { checkFundingLimit, rejectOverLimitFunding } from "../services/funding-limits";
 
 const router = express.Router();
+
+/**
+ * CRYPTO SALE SELF-REFUND — a crypto_sale payout transfer FAILED after the
+ * sale had already answered 'processing'. Refund the seller's stablecoin
+ * wallet (the debit that the sell route took up front), flip the sale row to
+ * 'failed' with the provider reason, and credit a visible refund transaction.
+ *
+ * Idempotency: the sale row is only refunded while still 'processing'/'pending'
+ * (the WHERE guard), so a webhook replay after a manual or inline refund can
+ * never double-credit.
+ */
+async function refundCryptoSalePayout(transfer: any, reason: string): Promise<void> {
+    const saleId = String(transfer.source_id || "");
+    if (!saleId) return;
+
+    const saleRes = await query(`SELECT * FROM crypto_sales WHERE id = $1`, [saleId]);
+    const sale = saleRes.rows[0];
+    if (!sale || !["processing", "pending"].includes(String(sale.status))) return;
+
+    const walletRes = await query(
+        `SELECT id FROM wallets WHERE id = $1 AND UPPER(currency) IN ('USDT','USDC')`,
+        [sale.wallet_id],
+    );
+    const walletId = walletRes.rows[0]?.id;
+
+    await query(
+        `UPDATE crypto_sales SET status = 'failed', failure_reason = $2, refunded_at = CURRENT_TIMESTAMP WHERE id = $1`,
+        [saleId, reason],
+    );
+
+    if (walletId) {
+        const usdDebit = Number(sale.usd_debit || 0);
+        if (usdDebit > 0) {
+            await query(`UPDATE wallets SET balance = balance + $1 WHERE id = $2`, [usdDebit, walletId]);
+            await query(
+                `INSERT INTO transactions
+                   (user_id, wallet_id, reference, type, transaction_type, amount, currency, status, description)
+                 VALUES ($1, $2, $3, 'credit', 'crypto_sale_refund', $4, $5, 'success', $6)
+                 ON CONFLICT (reference) DO NOTHING`,
+                [sale.user_id, walletId, `${sale.reference}-REFUND`, usdDebit, sale.from_asset || "USDT",
+                 "Refund — crypto sale payout failed"],
+            );
+        }
+    }
+
+    try {
+        await createNotification({
+            businessId: "", userId: sale.user_id, type: "alert", title: "Crypto sale failed — refunded",
+            message: `Your ${sale.from_asset || "stablecoin"} sale could not be settled. The wallet has been refunded.`,
+        });
+    } catch { /* best-effort */ }
+}
 
 /**
  * Flutterwave BILL PAYMENT webhooks — settle pending bill_payments rows.
@@ -506,6 +559,12 @@ const handleSquadWebhook = async (event: any) => {
                     console.error(`Auto-reversal failed for Squad transfer ${reference}:`, reversalError);
                 }
             }
+
+            // SPLIT/POT WITHDRAWAL SYNC: finalize a withdrawal request riding
+            // this transfer (multi-approval withdrawals use the same rails).
+            try { await reconcileWithdrawalByTransferReference(reference); } catch (wdErr: any) {
+                console.error(`Split/pot withdrawal reconcile failed for ${reference}:`, wdErr?.message);
+            }
         }
     }
 };
@@ -822,6 +881,12 @@ const handleMonnifyWebhook = async (event: any) => {
                  WHERE id = $5`,
                 [newStatus, failureReason, JSON.stringify(transferData), JSON.stringify(transferData), transfer.id]
             );
+
+            // SPLIT/POT WITHDRAWAL SYNC — finalize the withdrawal request on
+            // this transfer reference (see split-pot-wallets.ts).
+            try { await reconcileWithdrawalByTransferReference(String(reference || "")); } catch (wdErr: any) {
+                console.error(`Split/pot withdrawal reconcile failed for ${reference}:`, wdErr?.message);
+            }
         }
     }
 
@@ -872,6 +937,11 @@ const handleMonnifyWebhook = async (event: any) => {
                             console.error(`Auto-reversal failed for Monnify transfer ${reference}:`, reversalError);
                         }
                     }
+
+                    // SPLIT/POT WITHDRAWAL SYNC (bulk disbursement loop).
+                    try { await reconcileWithdrawalByTransferReference(String(reference || "")); } catch (wdErr: any) {
+                        console.error(`Split/pot withdrawal reconcile failed for ${reference}:`, wdErr?.message);
+                    }
                 }
             }
         } else {
@@ -912,6 +982,11 @@ const handleMonnifyWebhook = async (event: any) => {
                     } catch (reversalError) {
                         console.error(`Auto-reversal failed for Monnify transfer ${reference}:`, reversalError);
                     }
+                }
+
+                // SPLIT/POT WITHDRAWAL SYNC (single disbursement).
+                try { await reconcileWithdrawalByTransferReference(String(reference || "")); } catch (wdErr: any) {
+                    console.error(`Split/pot withdrawal reconcile failed for ${reference}:`, wdErr?.message);
                 }
             }
         }
@@ -995,10 +1070,12 @@ async function creditWalletFundingTransaction(transaction: any, providerName: st
 
         // 4. Funding fee -> REVENUE ledger (owner invariant: deposit fees are
         //    revenue, they must NOT sit in the platform operational ledger).
+        //    Currency follows the CHECKOUT currency (USD for stablecoin-target
+        //    card fundings, NGN otherwise) — not hardcoded NGN.
         const fee = parseFloat(transaction.fee || 0);
         if (fee > 0) {
             try {
-                await creditRevenueWallet(fee, 'NGN', reference, 'Wallet Funding Fee', 'flutterwave');
+                await creditRevenueWallet(fee, transaction.currency || 'NGN', reference, 'Wallet Funding Fee', 'flutterwave');
             } catch (feeErr: any) {
                 console.warn(`Funding fee revenue credit skipped for ${reference}:`, (feeErr?.message || feeErr).toString().substring(0, 150));
             }
@@ -1153,12 +1230,19 @@ const handleFlutterwaveWebhook = async (event: any) => {
                 const newBalance = newBalanceRes.rows.length > 0 ? parseFloat(newBalanceRes.rows[0].balance) : null;
 
                 if (transaction.user_id) {
+                    // Stablecoin card fundings settle in USD and credit the
+                    // USDT/USDC wallet 1:1 — render the amount in the
+                    // checkout currency instead of a hardcoded ₦.
+                    const creditCurrency = String(transaction.currency || 'NGN').toUpperCase();
+                    const creditAmount = parseFloat(transaction.amount).toLocaleString();
                     await createNotification({
                         businessId: businessId!,
                         userId: transaction.user_id,
                         type: "credit",
                         title: "Wallet Credited",
-                        message: `Your wallet has been credited with ₦${parseFloat(transaction.amount).toLocaleString()}`,
+                        message: creditCurrency === 'NGN'
+                            ? `Your wallet has been credited with ₦${creditAmount}`
+                            : `Your wallet has been credited with ${creditAmount} ${creditCurrency}`,
                         actionUrl: "/wallet",
                         actionType: "view_wallet",
                         metadata: { amount: parseFloat(transaction.amount), reference, transactionType: "wallet_funding" },
@@ -1479,6 +1563,38 @@ const handleFlutterwaveWebhook = async (event: any) => {
             } catch (reversalError) {
                 console.error(`Auto-reversal failed for Flutterwave transfer ${reference}:`, reversalError);
             }
+        }
+
+        // CRYPTO SALE SYNC: transfers queued by the personal crypto-sell route
+        // (source_type='crypto_sale', wallet_id NULL — the stablecoin wallet
+        // was already debited) must finalise the linked crypto_sales row: the
+        // sale completes when the payout lands and self-refunds the USDT
+        // wallet when the payout fails. Without this, a sale that went out
+        // 'processing' stays 'processing' forever even after the provider
+        // reports a final state.
+        if (transfer.source_type === 'crypto_sale' && transfer.source_id) {
+            try {
+                if (newStatus === 'success') {
+                    await query(
+                        `UPDATE crypto_sales
+                            SET status = 'completed', provider_reference = $2,
+                                failure_reason = NULL, completed_at = CURRENT_TIMESTAMP
+                          WHERE id = $1 AND status IN ('processing','pending')`,
+                        [transfer.source_id, reference],
+                    );
+                } else if (newStatus === 'failed') {
+                    await refundCryptoSalePayout(transfer, failureReason || 'Payout failed at the provider');
+                }
+            } catch (saleSyncErr) {
+                console.error(`Crypto sale sync failed for ${reference}:`, saleSyncErr);
+            }
+        }
+
+        // SPLIT/POT WITHDRAWAL SYNC — finalize a multi-approval withdrawal
+        // riding this Flutterwave transfer (after the auto-reversal above so
+        // the refund evidence is already on disk when it checks).
+        try { await reconcileWithdrawalByTransferReference(String(reference || "")); } catch (wdErr: any) {
+            console.error(`Split/pot withdrawal reconcile failed for ${reference}:`, wdErr?.message);
         }
     }
 };

@@ -25,6 +25,8 @@ import { sendWhatsApp } from "../services/whatsapp";
 import { logAuditEvent, generateTransactionHash } from "../services/audit";
 import { transferQueue } from "../lib/queues";
 import { evaluateOutflow, fraudRejectReason } from "../services/fraud";
+// ROUND-UP AUTO-SAVE (personal NGN spends): shared spare-change hook.
+import { maybeApplyRoundUp } from "../features/personal/routes/roundup";
 
 const router = express.Router();
 
@@ -686,16 +688,23 @@ router.post("/single", authenticateToken, checkSubscriptionStatus, checkFeatureP
       }
     }
 
-    // Currency guard: an NGN wallet cannot fund a USD payout (and vice versa)
-    const walletCurRes = await query(`SELECT currency FROM wallets WHERE id = $1`, [walletId]);
-    if (walletCurRes.rows.length > 0) {
-      const walletCurrency = String(walletCurRes.rows[0].currency || 'NGN').toUpperCase();
-      if (walletCurrency !== neededCurrency) {
-        return res.status(400).json({
-          success: false,
-          error: `Source wallet is ${walletCurrency} but this transfer pays out in ${neededCurrency}. Select the ${neededCurrency} wallet.`,
-        });
-      }
+    // Currency + OWNERSHIP guard: the caller may only spend their OWN personal
+    // wallet or a wallet of their own business. Previously only the currency
+    // was checked, so any manage_finance caller could debit ANY wallet id —
+    // including another user's personal wallet (VAPT: cross-tenant spend).
+    const walletCurRes = await query(
+      `SELECT currency FROM wallets WHERE id = $1 AND (user_id = $2 OR (business_id IS NOT NULL AND business_id = $3))`,
+      [walletId, userId, businessId || null],
+    );
+    if (walletCurRes.rows.length === 0) {
+      return res.status(403).json({ success: false, error: "Invalid source wallet", code: "WALLET_NOT_AUTHORIZED" });
+    }
+    const walletCurrency = String(walletCurRes.rows[0].currency || 'NGN').toUpperCase();
+    if (walletCurrency !== neededCurrency) {
+      return res.status(400).json({
+        success: false,
+        error: `Source wallet is ${walletCurrency} but this transfer pays out in ${neededCurrency}. Select the ${neededCurrency} wallet.`,
+      });
     }
 
     const reference = genRef();
@@ -911,6 +920,24 @@ router.post("/single", authenticateToken, checkSubscriptionStatus, checkFeatureP
       }
     } catch (bErr) {
       console.error("Beneficiary auto-save failed (non-fatal):", bErr);
+    }
+
+    // ROUND-UP AUTO-SAVE (personal paths only): when a personal NGN transfer
+    // settles successfully, sweep the spare change into the user's vault.
+    // maybeApplyRoundUp never throws — a round-up failure can never corrupt
+    // the transfer response. Personal = no business context (business
+    // transfers must never trigger personal round-ups).
+    if (
+      finalTransfer.status === 'success' &&
+      !businessId &&
+      String(finalTransfer.currency || 'NGN').toUpperCase() === 'NGN'
+    ) {
+      maybeApplyRoundUp({
+        userId: String(userId || ''),
+        amount: Number(finalTransfer.amount),
+        sourceType: 'transfer',
+        sourceReference: finalTransfer.reference,
+      });
     }
 
     const statusCode = finalTransfer.status === 'failed' ? 200 : 200;
@@ -1595,6 +1622,28 @@ router.post("/bulk", authenticateToken, checkSubscriptionStatus, checkFeaturePer
       overallSuccess = statusCounts.failed ? statusCounts.success > 0 : true;
     }
 
+    // ROUND-UP AUTO-SAVE (personal paths only): each successful NGN payout in
+    // the batch sweeps its spare change into the user's vault. NOTE: /bulk
+    // currently hard-requires a businessId above, so personal callers cannot
+    // reach this point today — the hook is wired behind the same personal gate
+    // for parity should bulk open to personal accounts.
+    if (!businessId) {
+      for (const t of finalTransfers) {
+        if (
+          t.status === 'success' &&
+          String(t.currency || 'NGN').toUpperCase() === 'NGN' &&
+          Number(t.amount) > 0
+        ) {
+          maybeApplyRoundUp({
+            userId: String(req.user?.userId || ''),
+            amount: Number(t.amount),
+            sourceType: 'transfer',
+            sourceReference: t.reference,
+          });
+        }
+      }
+    }
+
     res.json({ 
       success: overallSuccess, 
       message: responseMessage,
@@ -1711,10 +1760,15 @@ router.get("/", authenticateToken, async (req: AuthenticatedRequest, res) => {
     const { search, status, startDate, endDate, walletId, direction, type, minAmount, maxAmount, page = 1, limit = 20, format } = req.query;
     const offset = (Number(page) - 1) * Number(limit);
 
-    // PERSONAL ACCOUNTS (businessId IS NULL): `business_id = $1` never matches
-    // NULL, so personal users used to get an EMPTY ledger here. Scope by the
-    // caller's own user_id in that case instead.
+    // PRODUCT RULE — ledgers are PRIVATE: "every user's, wallet's, and
+    // transaction history is separate for themselves". This history endpoint
+    // therefore ALWAYS scopes by the ACTING USER (req.user.id) — never by
+    // business_id alone — so an invited team member's transfers can never
+    // leak into the inviter's history (and vice versa). Personal accounts
+    // (businessId IS NULL) were already scoped this way; business accounts
+    // now are too.
     const personalScope = !businessId;
+    const actingUserId = req.user?.userId;
 
     // Build query for transfer_queue (existing)
     let tqQueryText = `SELECT 
@@ -1743,8 +1797,8 @@ router.get("/", authenticateToken, async (req: AuthenticatedRequest, res) => {
         updated_at,
         'transfer' as type
       FROM transfer_queue 
-      WHERE ${personalScope ? 'initiated_by = $1' : 'business_id = $1'}`;
-    let tqParams: any[] = [personalScope ? req.user?.userId : businessId];
+      WHERE initiated_by = $1`;
+    let tqParams: any[] = [actingUserId];
     let tqParamIdx = 2;
 
     // Build query for transactions (credits, and other transactions)
@@ -1766,8 +1820,8 @@ router.get("/", authenticateToken, async (req: AuthenticatedRequest, res) => {
         updated_at,
         'transaction' as type
       FROM transactions 
-      WHERE ${personalScope ? 'user_id = $1' : 'business_id = $1'}`;
-    let txParams: any[] = [personalScope ? req.user?.userId : businessId];
+      WHERE user_id = $1`;
+    let txParams: any[] = [actingUserId];
     let txParamIdx = 2;
 
     // Wallet filter: restrict to a specific wallet (credits/debits of that wallet only)

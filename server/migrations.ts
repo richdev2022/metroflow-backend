@@ -1,4 +1,7 @@
 import { query } from "./db";
+import { getSetting, setSetting } from "./services/app-config";
+import { hashPassword, verifyPassword } from "./services/auth";
+import { generateBusinessId } from "./utils/idGenerator";
 import { ensureFraudSchema } from "./features/fraud/schema";
 import { ensurePersonalSchema } from "./features/personal/schema";
 import { ensureBillsSchema } from "./features/personal/bills-schema";
@@ -159,6 +162,62 @@ export async function runPostInitializeMigrations(): Promise<void> {
     await query(`ALTER TABLE calls ALTER COLUMN business_id DROP NOT NULL`);
   });
 
+  // Apple Sign-In (Guideline 4.8) — users.apple_id mirrors users.google_id:
+  // POST /auth/apple resolves accounts by the verified Apple subject. The
+  // base CREATE TABLE + ALTER live in db.ts too; this keeps self-hosted
+  // databases on every boot path covered. Idempotent.
+  await step("users.apple_id", async () => {
+    await query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS apple_id VARCHAR(255)`);
+    await query(`CREATE INDEX IF NOT EXISTS idx_users_apple_id ON users(apple_id)`);
+  });
+
+  // SOCIAL MUSIC CLIP COLUMNS (web + mobile parity sweep) — the composers send
+  //   music_start_ms / music_duration_ms  (the song segment the author picked)
+  //   clip_start_ms  / clip_duration_ms   (alias spelling)
+  // for posts, stories and chat statuses, plus the sound attribution fields
+  // (sound_url / sound_title / music_volume / video_volume) for statuses.
+  // social_post_media + social_stories already carry the sound columns
+  // (features/personal/schema.ts); chat_statuses gains the full set here.
+  // All additive + idempotent — safe on every boot.
+  await step("social-music-clip-columns", async () => {
+    const clipColumnDdl = [
+      // Ordered post carousel (photo, video AND text-card rows).
+      `ALTER TABLE social_post_media ADD COLUMN IF NOT EXISTS music_start_ms INT`,
+      `ALTER TABLE social_post_media ADD COLUMN IF NOT EXISTS music_duration_ms INT`,
+      `ALTER TABLE social_post_media ADD COLUMN IF NOT EXISTS clip_start_ms INT`,
+      `ALTER TABLE social_post_media ADD COLUMN IF NOT EXISTS clip_duration_ms INT`,
+      // Defensive re-ensures — same statements as schema.ts, so a schema.ts
+      // regression can never make the INSERTs below 42703.
+      `ALTER TABLE social_post_media ADD COLUMN IF NOT EXISTS sound_url TEXT`,
+      `ALTER TABLE social_post_media ADD COLUMN IF NOT EXISTS sound_title VARCHAR(200)`,
+      `ALTER TABLE social_post_media ADD COLUMN IF NOT EXISTS music_volume NUMERIC DEFAULT 0.8`,
+      `ALTER TABLE social_post_media ADD COLUMN IF NOT EXISTS video_volume NUMERIC DEFAULT 1.0`,
+      // TEXT-CARD posts attach music too: the composer sends sound fields with
+      // no photo/video, so the sound rides ONE synthetic media row
+      // (media_type='text', url NULL). social_post_media.url started NOT NULL
+      // — relax it so the row can land. Photo/video rows always carry a url;
+      // only the synthetic text rows are NULL, and every media renderer
+      // filters empty urls out.
+      `ALTER TABLE social_post_media ALTER COLUMN url DROP NOT NULL`,
+      // 24h stories.
+      `ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS music_start_ms INT`,
+      `ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS music_duration_ms INT`,
+      `ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS clip_start_ms INT`,
+      `ALTER TABLE social_stories ADD COLUMN IF NOT EXISTS clip_duration_ms INT`,
+      // Chat statuses — sound attribution mirrors social_stories' column
+      // types (TEXT / VARCHAR(200) / DOUBLE PRECISION DEFAULT 0.8 / 1.0).
+      `ALTER TABLE chat_statuses ADD COLUMN IF NOT EXISTS sound_url TEXT`,
+      `ALTER TABLE chat_statuses ADD COLUMN IF NOT EXISTS sound_title VARCHAR(200)`,
+      `ALTER TABLE chat_statuses ADD COLUMN IF NOT EXISTS music_volume DOUBLE PRECISION DEFAULT 0.8`,
+      `ALTER TABLE chat_statuses ADD COLUMN IF NOT EXISTS video_volume DOUBLE PRECISION DEFAULT 1.0`,
+      `ALTER TABLE chat_statuses ADD COLUMN IF NOT EXISTS music_start_ms INT`,
+      `ALTER TABLE chat_statuses ADD COLUMN IF NOT EXISTS music_duration_ms INT`,
+      `ALTER TABLE chat_statuses ADD COLUMN IF NOT EXISTS clip_start_ms INT`,
+      `ALTER TABLE chat_statuses ADD COLUMN IF NOT EXISTS clip_duration_ms INT`,
+    ];
+    for (const ddl of clipColumnDdl) await query(ddl);
+  });
+
   // ---- 2. Ledger repairs (data, idempotent) ---------------------------
   await step("ensureLedgerAndVirtualAccountFixes", ensureLedgerAndVirtualAccountFixes);
   await step("reconcilePlatformLedger", reconcilePlatformLedger);
@@ -172,9 +231,11 @@ export async function runPostInitializeMigrations(): Promise<void> {
   await step("ensureLoginSecurityColumns", ensureLoginSecurityColumns);
 
   // ---- 3. Data ladders (gated UPDATEs — always LAST) ------------------
+  await step("seedDemoBusinessAccount", seedDemoBusinessAccount); // reviewer demo login (App Store Guideline 2.1) — runs before the ladders so the demo business is included
   await step("ensureBusinessRevenueLadder", ensureBusinessRevenueLadder);
   await step("ensureBusinessRevenueLadderV2", ensureBusinessRevenueLadderV2);
   await step("ensurePlanPricingLadder", ensurePlanPricingLadder);
+  await step("migrateLegacyApkToPersonalSlot", migrateLegacyApkToPersonalSlot);
 
   if (failures.length > 0) {
     console.error(`[migrations] ⚠ ${failures.length} migration step(s) failed (non-fatal):`);
@@ -233,6 +294,18 @@ async function ensureChatStatusesSchema(): Promise<void> {
   await query(
     `CREATE INDEX IF NOT EXISTS idx_chat_statuses_business_active ON chat_statuses(business_id, expires_at)`,
   );
+  // Status music — the chat-status composer attaches a track (id/title/url
+  // for catalog picks that have no social_sounds row) + the playback segment
+  // (start/duration ms) and the music/video mix volumes. Column types follow
+  // the story-music convention (social_stories: TEXT/INTEGER/DOUBLE PRECISION).
+  // ADD COLUMN IF NOT EXISTS keeps every boot idempotent.
+  await query(`ALTER TABLE chat_statuses ADD COLUMN IF NOT EXISTS sound_id TEXT`);
+  await query(`ALTER TABLE chat_statuses ADD COLUMN IF NOT EXISTS sound_title TEXT`);
+  await query(`ALTER TABLE chat_statuses ADD COLUMN IF NOT EXISTS sound_url TEXT`);
+  await query(`ALTER TABLE chat_statuses ADD COLUMN IF NOT EXISTS music_start_ms INTEGER`);
+  await query(`ALTER TABLE chat_statuses ADD COLUMN IF NOT EXISTS music_duration_ms INTEGER`);
+  await query(`ALTER TABLE chat_statuses ADD COLUMN IF NOT EXISTS music_volume DOUBLE PRECISION`);
+  await query(`ALTER TABLE chat_statuses ADD COLUMN IF NOT EXISTS video_volume DOUBLE PRECISION`);
   await query(`
     CREATE TABLE IF NOT EXISTS chat_status_views (
       status_id UUID NOT NULL REFERENCES chat_statuses(id) ON DELETE CASCADE,
@@ -912,6 +985,49 @@ async function ensurePayrollVerificationColumns(): Promise<void> {
   `);
   await query(`CREATE INDEX IF NOT EXISTS idx_biometric_user ON biometric_credentials(user_id)`);
   await query(`CREATE INDEX IF NOT EXISTS idx_biometric_token ON biometric_credentials(token_hash)`);
+
+  // Per-user transaction history (owner directive: every user's history is
+  // their own): transfer-ledger rows used to be written with business_id only
+  // and user_id NULL, so any query filtering transactions by user_id silently
+  // missed every transfer debit/fee/refund row. New writes carry
+  // user_id = transfer_queue.initiated_by (services/transfer.ts); this
+  // idempotent backfill repairs historical rows via the reference linkage
+  // (<ref>, <ref>-FEE, <ref>-REFUND, <ref>-FEE-REFUND).
+  await query(`
+    UPDATE transactions t
+    SET user_id = q.initiated_by
+    FROM transfer_queue q
+    WHERE t.user_id IS NULL
+      AND q.initiated_by IS NOT NULL
+      AND (
+        t.reference = q.reference
+        OR t.reference = q.reference || '-FEE'
+        OR t.reference = q.reference || '-REFUND'
+        OR t.reference = q.reference || '-FEE-REFUND'
+      )
+  `);
+
+  // Crypto sell quotes: GET /crypto/quote persists a binding quote row and
+  // POST /crypto/sell consumes it atomically (used_at claim), so the user is
+  // debited EXACTLY the numbers the screen showed — never a re-computed live
+  // rate that drifted between quote and sell.
+  await query(`
+    CREATE TABLE IF NOT EXISTS crypto_quotes (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      user_id UUID NOT NULL,
+      from_asset VARCHAR(10) NOT NULL,
+      settlement_amount DECIMAL(20, 2) NOT NULL,
+      rate DECIMAL(20, 8) NOT NULL,
+      usd_debit DECIMAL(20, 4) NOT NULL,
+      fee_amount DECIMAL(20, 2) NOT NULL,
+      net_amount DECIMAL(20, 2) NOT NULL,
+      provider VARCHAR(30),
+      expires_at TIMESTAMP NOT NULL,
+      used_at TIMESTAMP,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  await query(`CREATE INDEX IF NOT EXISTS idx_crypto_quotes_user ON crypto_quotes(user_id, created_at DESC)`);
 }
 
 async function ensureSystemSettingsDefaults(): Promise<void> {
@@ -2092,6 +2208,31 @@ async function ensureAppVersionsSchema(): Promise<void> {
   await query(`ALTER TABLE app_versions ADD COLUMN IF NOT EXISTS apk_url TEXT`);
   await query(`ALTER TABLE app_versions ADD COLUMN IF NOT EXISTS apk_size_bytes BIGINT`);
   await query(`ALTER TABLE app_versions ADD COLUMN IF NOT EXISTS apk_sha256 VARCHAR(64)`);
+
+  // Simplified release flow (2026-11): one row per app (personal/business) +
+  // platform, no admin-facing version numbers.
+  //   app_type          — which app the release belongs to (the mobile pop
+  //                       and the matching site section key off this).
+  //   url_type          — 'store' (site may render the store CTA) or 'custom'
+  //                       (mobile-only download link, NEVER shown on the site).
+  //   update_available  — the admin "new release available" toggle. ON = every
+  //                       user of that app/platform gets the in-app update
+  //                       modal instantly (forced when force_update is ON).
+  //                       Version numbers no longer drive the prompt; legacy
+  //                       builds still get the old comparison behaviour.
+  await query(`ALTER TABLE app_versions ADD COLUMN IF NOT EXISTS app_type VARCHAR(16) NOT NULL DEFAULT 'business'`);
+  await query(`ALTER TABLE app_versions ADD COLUMN IF NOT EXISTS url_type VARCHAR(16) NOT NULL DEFAULT 'store'`);
+  await query(`ALTER TABLE app_versions ADD COLUMN IF NOT EXISTS update_available BOOLEAN NOT NULL DEFAULT FALSE`);
+  await query(
+    `CREATE INDEX IF NOT EXISTS idx_app_versions_app_platform_active
+     ON app_versions (app_type, platform, is_active, version_code DESC)`,
+  );
+  // The seeded baseline rows were tracking placeholders, not announcements —
+  // under the new toggle semantics they must not prompt anyone on deploy.
+  await query(
+    `UPDATE app_versions SET update_available = FALSE
+     WHERE release_notes = 'Initial tracked release.'`,
+  );
 }
 
 /**
@@ -2568,4 +2709,271 @@ async function ensureVaptHardeningSchema(): Promise<void> {
 
   await query(`ALTER TABLE users ALTER COLUMN otp_code TYPE VARCHAR(255)`);
   await query(`ALTER TABLE businesses ALTER COLUMN otp_code TYPE VARCHAR(255)`);
+}
+
+/**
+ * LEGACY SINGLE-APK SLOT -> PER-APP SLOTS (one-time boot migration, idempotent).
+ *
+ * History: the admin App Releases page originally had a single direct-APK
+ * upload flow (POST /admin/app-versions/:id/apk) which stored the binary URL +
+ * sha256 + size on the app_versions row (apk_url / apk_sha256 /
+ * apk_size_bytes columns) and fed the site's single legacy "Download APK"
+ * alias (GET /public/app-links -> apk_url). The owner uploaded the PERSONAL
+ * mobile APK through that legacy slot. Commit 7044650 introduced per-app
+ * slots (system_settings keys personal_apk_url/personal_apk_version and
+ * business_apk_url/business_apk_version) rendered as two separate download
+ * buttons; the site shows the legacy apk_url alias only while BOTH new slots
+ * are unset.
+ *
+ * This migration moves that legacy upload into its real home:
+ *   IF a legacy APK value exists on app_versions (android, newest active)
+ *   AND personal_apk_url is not configured yet
+ *   -> copy url + version label into the personal slot,
+ *   THEN clear the legacy apk_url/apk_size_bytes/apk_sha256 keys so the old
+ *   card can never conflict with the per-app slots again.
+ * If the personal slot was already configured (owner re-uploaded after a
+ * previous copy), the slot wins and the legacy keys are still cleared.
+ * Fail-safe: wrapped in try/catch (plus the fault-isolated step() runner), so
+ * a failure logs loudly and NEVER blocks boot.
+ */
+async function migrateLegacyApkToPersonalSlot(): Promise<void> {
+  try {
+    // Newest active android release carrying a legacy APK — same ordering the
+    // public app-links endpoint uses for the legacy alias.
+    const legacy = await query(
+      `SELECT id, apk_url, version_name FROM app_versions
+        WHERE platform = 'android' AND is_active = TRUE AND apk_url IS NOT NULL
+        ORDER BY version_code DESC LIMIT 1`,
+    );
+    if (legacy.rows.length === 0) {
+      return; // nothing to migrate (fresh install or already migrated)
+    }
+
+    const legacyUrl = String(legacy.rows[0].apk_url || "").trim();
+    if (!legacyUrl) return;
+    const legacyVersionName = String(legacy.rows[0].version_name || "").trim();
+
+    const personalUrl = (await getSetting("personal_apk_url")).trim();
+    if (!personalUrl) {
+      // Copy the legacy APK into the personal slot (url + version label).
+      await setSetting(
+        "personal_apk_url",
+        legacyUrl,
+        "Direct APK download URL for the personal mobile app (marketing site)",
+      );
+      await setSetting(
+        "personal_apk_version",
+        legacyVersionName,
+        "Version label for the personal mobile app APK",
+      );
+      console.log(
+        `[migration] Legacy single-slot APK migrated into the Personal Mobile slot: url=${legacyUrl} version=${legacyVersionName || "(none)"}`,
+      );
+    } else {
+      console.log(
+        "[migration] Legacy APK found but the Personal Mobile slot is already configured — leaving the slot untouched",
+      );
+    }
+
+    // Remove the legacy keys either way so the old single-slot card can never
+    // conflict with the per-app slots (GET /public/app-links apk_url becomes
+    // NULL and the site relies purely on the per-slot settings).
+    const cleared = await query(
+      `UPDATE app_versions
+         SET apk_url = NULL, apk_size_bytes = NULL, apk_sha256 = NULL, updated_at = CURRENT_TIMESTAMP
+       WHERE apk_url IS NOT NULL
+       RETURNING id`,
+    );
+    console.log(
+      `[migration] Cleared legacy single-slot APK keys from ${cleared.rowCount} app_versions row(s)`,
+    );
+  } catch (error: any) {
+    // Never block boot — the step() runner also isolates this, but keep an
+    // explicit guard so a partial failure can never propagate upward.
+    console.error(
+      `[migrations] ⚠ migrateLegacyApkToPersonalSlot failed (non-fatal, continuing): ${error?.message || error}`,
+    );
+  }
+}
+
+/**
+ * DEMO BUSINESS ACCOUNT (App Store Guideline 2.1) — the reviewer credentials
+ * sunday@metricorex.com / Password@123 used to exist ONLY as a
+ * platform_admins row, so POST /auth/login answered 400 "Invalid email or
+ * password" and every business-app review flow was blocked at sign-in.
+ *
+ * This seed (idempotent, runs on EVERY boot in dev + production) guarantees a
+ * full BUSINESS account exists for the credentials above:
+ *   · businesses row "Metricorex Demo Business" (email = the reviewer email,
+ *     owned by the demo user)
+ *   · users row — role 'admin' (isBusinessAdmin), email_verified TRUE so the
+ *     login OTP gate is skipped, bcrypt-12 password hash matching
+ *     Password@123 (the same lib/rounds as hashPassword in services/auth)
+ *   · lockout counters cleared (failed_login_attempts / locked_until /
+ *     lock_count / account_blocked) so a reviewer typo can't lock the demo
+ * If the users row already exists, its password hash is re-synced to
+ * Password@123 (only when it no longer verifies) and email_verified is forced
+ * TRUE — reviewers can always log in.
+ */
+async function seedDemoBusinessAccount(): Promise<void> {
+  const DEMO_EMAIL = "sunday@metricorex.com";
+  const DEMO_PASSWORD = "Password@123";
+  const DEMO_BUSINESS_NAME = "Metricorex Demo Business";
+  // Profile-completion gates: /auth/login reports profileCompleted for admins
+  // via computeBusinessProfileCompleted(), which requires a REAL business
+  // name (not the "'s Workspace" SSO placeholder), industry, phone_number and
+  // logo_url. Seed them so the reviewer lands in the app, not on the
+  // completion screen. Logo = the official brand asset used by email
+  // templates (APP_LOGO_URL fallback).
+  const DEMO_BUSINESS_PHONE = "+2348012345678";
+  const DEMO_BUSINESS_LOGO = "https://metricorex.com/Assets/logo.png";
+
+  // 1) Business row (exists-check by the UNIQUE email — never duplicates).
+  let businessId: string | null = null;
+  const bizRes = await query(
+    `SELECT id FROM businesses WHERE email = $1 LIMIT 1`,
+    [DEMO_EMAIL],
+  );
+  if (bizRes.rows.length > 0) {
+    businessId = bizRes.rows[0].id;
+  } else {
+    // id is generated the same way registerBusiness does; the PK is only at
+    // collision risk from another concurrent boot — retry once with a fresh id.
+    for (let attempt = 0; attempt < 2 && !businessId; attempt++) {
+      try {
+        const candidate = generateBusinessId(DEMO_BUSINESS_NAME);
+        const planRes = await query(
+          `SELECT id FROM pricing_plans WHERE price = 0 LIMIT 1`,
+        );
+        await query(
+          `INSERT INTO businesses (id, name, email, industry, plan_id, subscription_status, phone_number, logo_url)
+           VALUES ($1, $2, $3, $4, $5, 'active', $6, $7)
+           ON CONFLICT (email) DO NOTHING`,
+          [
+            candidate,
+            DEMO_BUSINESS_NAME,
+            DEMO_EMAIL,
+            "Technology",
+            planRes.rows[0]?.id ?? null,
+            DEMO_BUSINESS_PHONE,
+            DEMO_BUSINESS_LOGO,
+          ],
+        );
+        const created = await query(
+          `SELECT id FROM businesses WHERE email = $1 LIMIT 1`,
+          [DEMO_EMAIL],
+        );
+        if (created.rows.length > 0) businessId = created.rows[0].id;
+      } catch (e: any) {
+        if (attempt === 1) throw e; // let the step runner log it
+      }
+    }
+  }
+
+  // Default task statuses for the demo workspace (parity with registration).
+  if (businessId) {
+    const defaultStatuses = [
+      { name: "pending", color: "#6b7280", is_default: true, sort_order: 0 },
+      { name: "in_progress", color: "#3b82f6", is_default: true, sort_order: 1 },
+      { name: "completed", color: "#10b981", is_default: true, sort_order: 2 },
+    ];
+    for (const status of defaultStatuses) {
+      await query(
+        `INSERT INTO task_statuses (business_id, name, color, is_default, sort_order)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (business_id, name) DO NOTHING`,
+        [businessId, status.name, status.color, status.is_default, status.sort_order],
+      ).catch(() => {}); // unique constraint may not exist on very old tables — cosmetic
+    }
+  }
+
+  // 2) User row.
+  let userId: string;
+  const userRes = await query(
+    `SELECT id, business_id as "businessId", password_hash as "passwordHash", email_verified as "emailVerified"
+     FROM users WHERE email = $1 LIMIT 1`,
+    [DEMO_EMAIL],
+  );
+  // The demo workspace must ALWAYS pass the profile gates — heal an existing
+  // business row too (older boots seeded it before the phone/logo fields).
+  if (businessId) {
+    await query(
+      `UPDATE businesses
+       SET phone_number = COALESCE(phone_number, $2),
+           logo_url = COALESCE(logo_url, $3),
+           industry = COALESCE(industry, 'Technology')
+       WHERE id = $1`,
+      [businessId, DEMO_BUSINESS_PHONE, DEMO_BUSINESS_LOGO],
+    );
+  }
+  if (userRes.rows.length > 0) {
+    const u = userRes.rows[0];
+    userId = u.id;
+    // Keep the hash in sync with Password@123 — but only rewrite it when the
+    // stored hash no longer verifies (avoids a bcrypt burn on every boot).
+    const hashOk = u.passwordHash
+      ? await verifyPassword(DEMO_PASSWORD, u.passwordHash).catch(() => false)
+      : false;
+    if (!hashOk) {
+      await query(
+        `UPDATE users SET password_hash = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+        [u.id, await hashPassword(DEMO_PASSWORD)],
+      );
+    }
+    // Verified email + clear lockout state + completed profile flag so
+    // reviewers are never gated (profile_completed covers the member-path
+    // completion prompt; admins pass via the business fields above).
+    await query(
+      `UPDATE users
+       SET email_verified = TRUE,
+           verified_at = COALESCE(verified_at, CURRENT_TIMESTAMP),
+           otp_code = NULL,
+           otp_expires_at = NULL,
+           failed_login_attempts = 0,
+           locked_until = NULL,
+           lock_count = 0,
+           account_blocked = FALSE,
+           profile_completed = TRUE,
+           profile_prompt_dismissed = TRUE,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1`,
+      [u.id],
+    );
+    // Attach the demo workspace when the account isn't a live member of
+    // another (existing) workspace — never hijack a real member's business.
+    const belongsToDemo = u.businessId === businessId;
+    if (!belongsToDemo) {
+      let workspaceMissing = true;
+      if (u.businessId) {
+        const ws = await query(`SELECT 1 FROM businesses WHERE id = $1 LIMIT 1`, [u.businessId]);
+        workspaceMissing = ws.rows.length === 0;
+      }
+      if (workspaceMissing && businessId) {
+        await query(
+          `UPDATE users SET business_id = $2, role = 'admin', updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+          [u.id, businessId],
+        );
+      }
+    }
+  } else {
+    const inserted = await query(
+      `INSERT INTO users
+        (business_id, email, password_hash, name, role, email_verified, verified_at, auth_provider,
+         profile_completed, profile_prompt_dismissed)
+       VALUES ($1, $2, $3, $4, 'admin', TRUE, CURRENT_TIMESTAMP, 'local', TRUE, TRUE)
+       RETURNING id`,
+      [businessId, DEMO_EMAIL, await hashPassword(DEMO_PASSWORD), "Demo Admin"],
+    );
+    userId = inserted.rows[0].id;
+  }
+
+  // 3) Ownership link — the demo business is owned by the demo user.
+  if (businessId) {
+    await query(
+      `UPDATE businesses SET owner_id = $2, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1 AND (owner_id IS NULL OR owner_id <> $2)`,
+      [businessId, userId],
+    );
+    console.log(`Seeded demo business account (reviewer login: ${DEMO_EMAIL})`);
+  }
 }

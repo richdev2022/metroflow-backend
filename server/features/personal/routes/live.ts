@@ -8,6 +8,12 @@ import { createNotification } from "../../../services/notifications";
 import { upload } from "../../../middleware/upload";
 import { uploadMediaBuffer } from "../../../services/media-upload";
 import { sendPushToUsers } from "../../../services/push";
+import { getSocketServer } from "../../../lib/socket";
+import {
+  buildCallingCredentials,
+  resolveProviderForRoom,
+} from "../../../lib/calling/factory";
+import { liveStageForCallRoom } from "../../../lib/live-stage";
 
 /**
  * LIVE — TikTok-style one-tap live streaming (rides the proven call-room
@@ -43,6 +49,12 @@ import { sendPushToUsers } from "../../../services/push";
  *   POST /live/vods/:vodId/view     → count a replay view
  *   POST /live/:id/invite           { user_ids } → push-invite Metricorex users to
  *                                   the stream (deep-links straight into the room)
+ *   GET  /live/battles/online-hosts → hosts currently live (challenge picker)
+ *   POST /live/battles/challenge    { liveId, toUserId } → host-vs-host invite
+ *   POST /live/battles/:id/accept   { liveId? } → opponent accepts (link streams)
+ *   POST /live/battles/:id/decline  { reason? } → opponent declines
+ *   POST /live/battles/:id/cancel   → challenger withdraws a pending invite
+ *   GET  /live/battles/pending      → invites addressed to me (newest first)
  *
  * Categories mirror TikTok: general, chat, talent, music, dance, food,
  * fashion, gaming, sports, education, business, faith, comedy.
@@ -495,6 +507,35 @@ router.post("/vods/:vodId/view", authenticateToken, async (req: AuthenticatedReq
   }
 });
 
+// DELETE /live/vods/:vodId — the host deletes their own replay (Replay tab
+// long-press / ⋯ menu). Admins may moderate any replay. The storage object is
+// left in place (cheap); the row disappears from every wall and the
+// /live/:id/vod reader, which is what the clients render.
+router.delete("/vods/:vodId", authenticateToken, checkSubscriptionStatus, async (req: AuthenticatedRequest, res) => {
+  try {
+    const vodId = String(req.params.vodId || "");
+    if (!/^[0-9a-f-]{36}$/i.test(vodId)) return res.status(400).json({ success: false, error: "Invalid replay" });
+    const userId = req.user!.userId;
+
+    const vod = await query(
+      `SELECT v.id, v.host_id, u.role FROM live_vods v JOIN users u ON u.id = $2 WHERE v.id = $1`,
+      [vodId, userId],
+    );
+    if (!vod.rows.length) return res.status(404).json({ success: false, error: "Replay not found" });
+    const isHost = String(vod.rows[0].host_id) === String(userId);
+    const isAdmin = ["admin", "super_admin"].includes(String(vod.rows[0].role || ""));
+    if (!isHost && !isAdmin) {
+      return res.status(403).json({ success: false, error: "Only the host can delete this replay" });
+    }
+
+    await query(`DELETE FROM live_vods WHERE id = $1`, [vodId]);
+    res.json({ success: true, data: { deleted: vodId } });
+  } catch (e: any) {
+    console.error("live replay delete error:", e?.message);
+    res.status(500).json({ success: false, error: "Could not delete the replay" });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Gifting — TikTok-style. Catalog is static in code so the tray renders
 // instantly; the ADMIN sets per-gift price overrides + all livestream fees
@@ -879,6 +920,29 @@ router.post("/:id/gifts", authenticateToken, requirePersonalKyc(), async (req: A
         }).catch(() => {});
       }
 
+      // REAL-TIME gift broadcast — viewers' gift banners used to depend purely
+      // on REST polling (re-showing the same gifts every poll). The room now
+      // gets an instant `live:gift` event; polling stays as the fallback.
+      try {
+        const io = getSocketServer();
+        if (io && decision !== "hold") {
+          const callRow = await query(`SELECT id FROM calls WHERE call_code = $1 LIMIT 1`, [session.call_code]).catch(() => ({ rows: [] as any[] }));
+          const roomId = callRow.rows[0]?.id || session.call_code;
+          io.to(`room:${roomId}`).emit("live:gift", {
+            sessionCode: session.call_code,
+            sessionId: session.id,
+            gift: { id: gift.id, name: gift.name, icon: gift.icon, tier: (gift as any).tier || "starter" },
+            quantity,
+            total_amount: total,
+            sender_name: senderRes.rows[0]?.name || "Someone",
+            reference,
+            sent_at: new Date().toISOString(),
+          });
+        }
+      } catch (emitErr: any) {
+        console.error("[live:gifts] socket emit skipped:", emitErr?.message);
+      }
+
       const balRes = await query(`SELECT balance FROM wallets WHERE id = $1`, [senderWallet.id]);
       res.status(201).json({
         success: true,
@@ -1034,13 +1098,72 @@ router.post("/:id/join", authenticateToken, async (req: AuthenticatedRequest, re
     // before the backing-row fix) and hand the call id to the watch page so it
     // can mint media credentials via POST /calls/:id/join.
     const callId = await ensureLiveCallRow(s);
+    // MEDIA CREDENTIALS ON THE LIVE-JOIN RESPONSE ITSELF: the mobile watch
+    // screen treats `calling` from /live/:id/join as the authoritative media
+    // contract and only used the /calls/:id/join "heal" call as a fallback —
+    // when that heal call failed (timeout, 404 on a repaired room) the app
+    // silently dropped into the MediaSoup path on a LIVEKIT room, where no
+    // producer ever arrives and the viewer stares at a black/blank stage
+    // forever. Minting here (identical to POST /calls/:id/join) removes the
+    // second round-trip AND the failure mode: every joiner — host, approved
+    // stage guest or receive-only viewer — gets a complete, provider-correct
+    // credential object in one response. ADDITIVE field; older clients that
+    // ignore `calling` are unaffected.
+    let calling: Record<string, unknown> | undefined;
+    if (callId) {
+      try {
+        const provider = await resolveProviderForRoom("call", callId, s.provider || null);
+        const liveStage = await liveStageForCallRoom(callId, userId);
+        const userRes = await query(`SELECT name FROM users WHERE id = $1 LIMIT 1`, [userId]);
+        calling = (await buildCallingCredentials(provider, {
+          roomType: "call",
+          roomId: callId,
+          title: s.title || s.call_code || "",
+          identity: userId,
+          displayName: userRes.rows[0]?.name || "Viewer",
+          isHost: liveStage.isLiveSession ? liveStage.isHost || liveStage.isStage : s.host_id === userId,
+          canPublish: liveStage.isLiveSession ? liveStage.canPublish : undefined,
+          remainingSeconds: null,
+          maxParticipants: null,
+        })) as unknown as Record<string, unknown>;
+      } catch (credErr: any) {
+        // Never fail the join over credentials — the mobile/web clients keep
+        // their existing /calls/:id/join + /rtc/token heal paths.
+        console.error("[live] join credential mint failed:", credErr?.message);
+      }
+    }
+    // FULL ROOM STATE on (re)join — ADDITIVE fields. A retry/reconnect re-joins
+    // here and gets everything needed to render immediately: stream status,
+    // live viewer count, and (host view) the gift pocket balance for the
+    // studio header. Producer lists ride the socket layer (`mediasoup:getProducers`
+    // + the producer snapshot now included in every `mediasoup:createWebRtcTransport`
+    // ack) because the SFU state changes faster than REST ever could.
+    const hostView = s.host_id === userId;
+    let giftPocketBalance: number | null = null;
+    if (hostView) {
+      try {
+        const pocket = await query(
+          `SELECT GREATEST(0, total_earned - total_withdrawn) AS balance FROM live_gift_pockets WHERE user_id = $1 LIMIT 1`,
+          [userId],
+        );
+        giftPocketBalance = Number(pocket.rows[0]?.balance) || 0;
+      } catch { /* additive — never fail the join over it */ }
+    }
     res.json({
       success: true,
       // MODERN ROUTE (see GET /:id): /live/watch?code=… — the mobile WebView
       // and any deep link land on the real watch room instead of the legacy
       // /join-call URL the web app ignores. Absolute + ?token= for the native
       // WebView (see authedWatchUrl helper).
-      data: { watch_url: authedWatchUrl(s.call_code, req), call_id: callId, session: s },
+      data: {
+        watch_url: authedWatchUrl(s.call_code, req),
+        call_id: callId,
+        ...(calling ? { calling } : {}),
+        session: s,
+        status: s.status,
+        viewer_count: Number(s.current_viewers) || 0,
+        ...(hostView && giftPocketBalance != null ? { gift_pocket_balance: giftPocketBalance } : {}),
+      },
     });
   } catch (e: any) {
     console.error("live join error:", e?.message);
@@ -1186,7 +1309,7 @@ router.post("/:id/chat", authenticateToken, async (req: AuthenticatedRequest, re
       `INSERT INTO live_messages (session_id, user_id, body) VALUES ($1,$2,$3) RETURNING *`,
       [s.id, req.user!.userId, body],
     );
-    const u = await query(`SELECT name, avatar_url FROM users WHERE id = $1`, [req.user!.userId]);
+    const u = await query(`SELECT name, avatar_url, username FROM users WHERE id = $1`, [req.user!.userId]);
     res.status(201).json({
       success: true,
       data: {
@@ -1194,6 +1317,16 @@ router.post("/:id/chat", authenticateToken, async (req: AuthenticatedRequest, re
           id: r.rows[0].id, session_id: s.id, user_id: req.user!.userId, body,
           is_pinned: false, created_at: r.rows[0].created_at,
           author: { id: req.user!.userId, name: u.rows[0]?.name, photo: u.rows[0]?.avatar_url },
+          // `user` object — the mobile live viewer reads message.user.{id,name,
+          // photo|avatar_url} for the commenter avatar + display name; `author`
+          // stays for the web client. Same avatar under every spelling.
+          user: {
+            id: req.user!.userId,
+            name: u.rows[0]?.name ?? null,
+            username: u.rows[0]?.username ?? null,
+            photo: u.rows[0]?.avatar_url ?? null,
+            avatar_url: u.rows[0]?.avatar_url ?? null,
+          },
         },
       },
     });
@@ -1216,7 +1349,7 @@ router.get("/:id/chat", authenticateToken, async (req: AuthenticatedRequest, res
       where += ` AND m.created_at > (SELECT created_at FROM live_messages WHERE id = $2)`;
     }
     const r = await query(
-      `SELECT m.id, m.user_id, m.body, m.is_pinned, m.created_at, u.name AS author_name, u.avatar_url AS author_photo
+      `SELECT m.id, m.user_id, m.body, m.is_pinned, m.created_at, u.name AS author_name, u.avatar_url AS author_photo, u.username AS author_username
        FROM live_messages m JOIN users u ON u.id = m.user_id
        WHERE ${where} ORDER BY m.created_at ASC LIMIT 200`,
       params,
@@ -1227,6 +1360,16 @@ router.get("/:id/chat", authenticateToken, async (req: AuthenticatedRequest, res
         messages: r.rows.map((m) => ({
           id: m.id, body: m.body, is_pinned: m.is_pinned, created_at: m.created_at,
           author: { id: m.user_id, name: m.author_name, photo: m.author_photo },
+          // `user` object — the mobile live viewer renders commenter avatar +
+          // display name from message.user.{id,name,photo|avatar_url}; the
+          // web client keeps reading `author`. Same avatar under every key.
+          user: {
+            id: m.user_id,
+            name: m.author_name ?? null,
+            username: m.author_username ?? null,
+            photo: m.author_photo ?? null,
+            avatar_url: m.author_photo ?? null,
+          },
         })),
       },
     });
@@ -1875,6 +2018,436 @@ const BATTLE_SELECT = `
     JOIN users u_a ON u_a.id = b.host_a_id
     LEFT JOIN users u_b ON u_b.id = b.host_b_id`;
 
+// ---------------------------------------------------------------------------
+// HOST-vs-HOST BATTLE INVITES — the matchmaking lobby for live challenges.
+//
+//   GET  /live/battles/online-hosts   → other hosts currently live (challenge picker)
+//   POST /live/battles/challenge      { liveId, toUserId } → send an invite
+//   POST /live/battles/:id/accept     { liveId? } → opponent links their stream
+//   POST /live/battles/:id/decline    { reason? } → opponent says no
+//   POST /live/battles/:id/cancel     → challenger withdraws a pending invite
+//   GET  /live/battles/pending        → invites addressed to me (newest first)
+//
+// Invites persist in `live_battle_invites` (schema.ts) — deliberately SEPARATE
+// from the gift-scored PK matches in `live_battles`, whose shape/lifecycle
+// (session_a_id NOT NULL, status pending|active|ended) does not fit a lobby.
+// Pending invites older than 10 minutes flip to 'expired' whenever the lists
+// below are fetched (expire-on-read; no cron needed).
+//
+// The accept/decline/cancel paths collide with the legacy PK-battle handlers
+// further down, so these routes run FIRST and call next() when the id is not
+// an invite — the legacy PK handlers keep serving their own battle ids.
+// ---------------------------------------------------------------------------
+const BATTLE_INVITE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const BATTLE_INVITE_TTL_MINUTES = 10;
+
+async function expireStaleBattleInvites() {
+  try {
+    await query(
+      `UPDATE live_battle_invites
+          SET status = 'expired', updated_at = CURRENT_TIMESTAMP
+        WHERE status = 'pending'
+          AND created_at < NOW() - INTERVAL '10 minutes'`,
+    );
+  } catch (e: any) {
+    console.error("[live:battle-invites] expire error:", e?.message);
+  }
+}
+
+const BATTLE_INVITE_SELECT = `
+  SELECT bi.*, u_c.name AS challenger_name, u_c.avatar_url AS challenger_avatar,
+         u_o.name AS opponent_name, u_o.avatar_url AS opponent_avatar,
+         l_c.call_code AS challenger_code, l_c.title AS challenger_title,
+         l_o.call_code AS opponent_code, l_o.title AS opponent_title
+    FROM live_battle_invites bi
+    JOIN users u_c ON u_c.id = bi.challenger_id
+    JOIN users u_o ON u_o.id = bi.opponent_id
+    LEFT JOIN live_sessions l_c ON l_c.id = bi.challenger_live_id
+    LEFT JOIN live_sessions l_o ON l_o.id = bi.opponent_live_id`;
+
+function decorateBattleInvite(b: any) {
+  const expiresInSeconds =
+    b.status === "pending" && b.created_at
+      ? Math.max(
+          0,
+          BATTLE_INVITE_TTL_MINUTES * 60 -
+            Math.round((Date.now() - new Date(b.created_at).getTime()) / 1000),
+        )
+      : 0;
+  return {
+    id: b.id,
+    status: b.status,
+    reason: b.reason ?? null,
+    challenger: { id: b.challenger_id, name: b.challenger_name, avatar: b.challenger_avatar },
+    opponent: { id: b.opponent_id, name: b.opponent_name, avatar: b.opponent_avatar },
+    liveId: b.challenger_live_id,          // challenger's stream
+    code: b.challenger_code,               // challenger's watch code
+    title: b.challenger_title,
+    opponentLiveId: b.opponent_live_id,    // set when the opponent accepted
+    opponentCode: b.opponent_code,
+    createdAt: b.created_at,
+    updatedAt: b.updated_at,
+    expiresInSeconds,
+  };
+}
+
+/** The caller's CURRENT live session (host + status='live'), newest first. */
+async function myActiveLive(userId: string) {
+  const r = await query(
+    `SELECT * FROM live_sessions WHERE host_id = $1 AND status = 'live' ORDER BY started_at DESC LIMIT 1`,
+    [userId],
+  );
+  return r.rows[0] ?? null;
+}
+
+/** Fan a battle event out to per-user socket rooms (`user:<id>`). */
+function emitBattleEvent(event: string, userIds: string[], payload: Record<string, unknown>) {
+  try {
+    const io = getSocketServer();
+    if (!io) return;
+    for (const uid of userIds) {
+      if (uid) io.to(`user:${uid}`).emit(event, payload);
+    }
+  } catch (e: any) {
+    console.error(`[live:battle-invites] ${event} socket emit skipped:`, e?.message);
+  }
+}
+
+/** Challengeable opponents — other hosts currently live (excludes the caller). */
+router.get("/battles/online-hosts", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  try {
+    await expireStaleBattleInvites();
+    const r = await query(
+      `SELECT l.id AS live_id, l.call_code, l.title, l.current_viewers, l.started_at,
+              u.id AS user_id, u.name AS host_name, u.avatar_url AS host_photo
+         FROM live_sessions l JOIN users u ON u.id = l.host_id
+        WHERE l.status = 'live' AND l.host_id <> $1
+        ORDER BY l.current_viewers DESC, l.started_at DESC
+        LIMIT 50`,
+      [req.user!.userId],
+    );
+    const hosts = r.rows.map((row: any) => ({
+      userId: row.user_id,
+      name: row.host_name,
+      avatar: row.host_photo,
+      liveId: row.live_id,
+      code: row.call_code,
+      title: row.title,
+      viewerCount: Number(row.current_viewers) || 0,
+    }));
+    res.json({ success: true, data: { hosts } });
+  } catch (e: any) {
+    console.error("battle online-hosts error:", e?.message);
+    res.status(500).json({ success: false, error: "Could not load online hosts" });
+  }
+});
+
+/** Send a battle challenge to another host (caller must be live). */
+router.post("/battles/challenge", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  try {
+    const userId = req.user!.userId;
+    const liveId = String(req.body?.liveId || "").trim();
+    const toUserId = String(req.body?.toUserId || "").trim();
+    if (!liveId) return res.status(400).json({ success: false, error: "liveId is required (your own live session)" });
+    if (!toUserId) return res.status(400).json({ success: false, error: "toUserId is required" });
+    if (!BATTLE_INVITE_ID_RE.test(liveId) || !BATTLE_INVITE_ID_RE.test(toUserId)) {
+      return res.status(400).json({ success: false, error: "liveId and toUserId must be valid ids" });
+    }
+    if (toUserId === userId) return res.status(400).json({ success: false, error: "You cannot challenge yourself" });
+
+    const mine = await query(
+      `SELECT id, call_code FROM live_sessions WHERE id = $1::uuid AND host_id = $2 AND status = 'live' LIMIT 1`,
+      [liveId, userId],
+    );
+    if (!mine.rows[0]) return res.status(400).json({ success: false, error: "Your stream was not found or is not live" });
+
+    const opp = await query(`SELECT id, name FROM users WHERE id = $1::uuid LIMIT 1`, [toUserId]);
+    if (!opp.rows[0]) return res.status(404).json({ success: false, error: "Opponent not found" });
+
+    // One outstanding invite per challenger→opponent pair (anti-spam).
+    const dupe = await query(
+      `SELECT id FROM live_battle_invites WHERE challenger_id = $1 AND opponent_id = $2 AND status = 'pending' LIMIT 1`,
+      [userId, toUserId],
+    );
+    if (dupe.rows[0]) {
+      return res.status(409).json({ success: false, error: "You already have a pending battle invite with this host", code: "INVITE_ALREADY_PENDING" });
+    }
+
+    const ins = await query(
+      `INSERT INTO live_battle_invites (challenger_id, opponent_id, challenger_live_id)
+       VALUES ($1,$2,$3) RETURNING *`,
+      [userId, toUserId, mine.rows[0].id],
+    );
+    const full = await query(`${BATTLE_INVITE_SELECT} WHERE bi.id = $1`, [ins.rows[0].id]);
+    const battle = decorateBattleInvite(full.rows[0]);
+
+    const challengerName = String(req.user!.name || "A streamer");
+    const inviteData = {
+      battleId: String(ins.rows[0].id),
+      fromUserId: String(userId),
+      fromName: challengerName,
+      liveId: String(mine.rows[0].id),
+      code: String(mine.rows[0].call_code || ""),
+    };
+
+    createNotification({
+      userId: toUserId,
+      type: "social",
+      title: "⚔️ Battle invite",
+      message: `${challengerName} challenged you to a LIVE battle — open the app to accept.`,
+      metadata: { kind: "battle_invite", battleId: inviteData.battleId, liveCode: inviteData.code },
+    }).catch(() => {});
+
+    // Deep-link push: `data` drives the web service worker + mobile router.
+    sendPushToUsers(
+      [{ userId: toUserId }],
+      {
+        title: "⚔️ Battle invite",
+        body: `${challengerName} challenged you to a LIVE battle — tap to respond.`,
+        data: { type: "battle_invite", ...inviteData },
+      },
+      { inApp: false, type: "battle_invite" },
+    ).catch(() => {});
+
+    emitBattleEvent("battle:invite", [toUserId], { ...inviteData, battle });
+
+    res.status(201).json({ success: true, data: { battle } });
+  } catch (e: any) {
+    console.error("battle challenge error:", e?.message);
+    res.status(500).json({ success: false, error: "Could not send the battle challenge" });
+  }
+});
+
+/**
+ * Opponent accepts an invite. Dispatch: when the id is not a battle invite
+ * we fall through (next) to the legacy PK-battle accept below, so the legacy
+ * gift-scored battles keep working unchanged on the same path.
+ */
+router.post("/battles/:id/accept", authenticateToken, async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const userId = req.user!.userId;
+    const inviteId = String(req.params.id || "");
+    if (!BATTLE_INVITE_ID_RE.test(inviteId)) return next();
+    const found = await query(`SELECT * FROM live_battle_invites WHERE id = $1 LIMIT 1`, [inviteId]);
+    if (!found.rows[0]) return next();
+    const invite = found.rows[0];
+
+    if (invite.opponent_id !== userId) {
+      return res.status(403).json({ success: false, error: "Only the invited host can accept this battle" });
+    }
+    if (invite.status !== "pending") {
+      return res.status(409).json({ success: false, error: `This battle was already ${invite.status}` });
+    }
+
+    // Bind the opponent's stream: { liveId } must be the caller's own live;
+    // without a body we fall back to their current live (if any).
+    let opponentLiveId: string | null = null;
+    const bodyLiveId = String(req.body?.liveId || "").trim();
+    if (bodyLiveId) {
+      if (!BATTLE_INVITE_ID_RE.test(bodyLiveId)) {
+        return res.status(400).json({ success: false, error: "liveId must be a valid live session id" });
+      }
+      const mine = await query(
+        `SELECT id, call_code FROM live_sessions WHERE id = $1::uuid AND host_id = $2 AND status = 'live' LIMIT 1`,
+        [bodyLiveId, userId],
+      );
+      if (!mine.rows[0]) return res.status(400).json({ success: false, error: "liveId is not one of your live streams" });
+      opponentLiveId = mine.rows[0].id;
+    } else {
+      const mine = await myActiveLive(userId);
+      opponentLiveId = mine?.id ?? null;
+    }
+
+    const upd = await query(
+      `UPDATE live_battle_invites
+          SET opponent_live_id = COALESCE($2::uuid, opponent_live_id), status = 'accepted', updated_at = CURRENT_TIMESTAMP
+        WHERE id = $1 AND status = 'pending'
+        RETURNING *`,
+      [invite.id, opponentLiveId],
+    );
+    if (!upd.rows[0]) return res.status(409).json({ success: false, error: "This battle is no longer pending" });
+
+    const oppLive = opponentLiveId
+      ? (await query(`SELECT id, call_code FROM live_sessions WHERE id = $1 LIMIT 1`, [opponentLiveId])).rows[0]
+      : null;
+    const opponentName = String(req.user!.name || "Your opponent");
+    const acceptedData = {
+      battleId: String(invite.id),
+      opponentUserId: String(userId),
+      opponentName,
+      liveId: String(oppLive?.id || opponentLiveId || ""),
+      code: String(oppLive?.call_code || ""),
+    };
+
+    createNotification({
+      userId: invite.challenger_id,
+      type: "social",
+      title: "⚔️ Battle accepted",
+      message: `${opponentName} accepted your battle invite — the stage is set!`,
+      metadata: { kind: "battle_accepted", battleId: acceptedData.battleId, liveCode: acceptedData.code },
+    }).catch(() => {});
+
+    sendPushToUsers(
+      [{ userId: invite.challenger_id }],
+      {
+        title: "⚔️ Battle accepted",
+        body: `${opponentName} accepted your battle invite — get ready!`,
+        data: { type: "battle_accepted", ...acceptedData },
+      },
+      { inApp: false, type: "battle_accepted" },
+    ).catch(() => {});
+
+    const full = await query(`${BATTLE_INVITE_SELECT} WHERE bi.id = $1`, [invite.id]);
+    const battle = decorateBattleInvite(full.rows[0]);
+    emitBattleEvent("battle:accepted", [invite.challenger_id], { ...acceptedData, battle });
+
+    res.json({ success: true, data: { battle } });
+  } catch (e: any) {
+    console.error("battle invite accept error:", e?.message);
+    res.status(500).json({ success: false, error: "Could not accept the battle" });
+  }
+});
+
+/** Opponent declines an invite (same dispatch as accept). */
+router.post("/battles/:id/decline", authenticateToken, async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const userId = req.user!.userId;
+    const inviteId = String(req.params.id || "");
+    if (!BATTLE_INVITE_ID_RE.test(inviteId)) return next();
+    const found = await query(`SELECT * FROM live_battle_invites WHERE id = $1 LIMIT 1`, [inviteId]);
+    if (!found.rows[0]) return next();
+    const invite = found.rows[0];
+
+    if (invite.opponent_id !== userId) {
+      return res.status(403).json({ success: false, error: "Only the invited host can decline this battle" });
+    }
+    if (invite.status !== "pending") {
+      return res.status(409).json({ success: false, error: `This battle was already ${invite.status}` });
+    }
+
+    const reason = req.body?.reason ? String(req.body.reason).slice(0, 300) : null;
+    const upd = await query(
+      `UPDATE live_battle_invites SET status = 'declined', reason = $2, updated_at = CURRENT_TIMESTAMP
+        WHERE id = $1 AND status = 'pending' RETURNING *`,
+      [invite.id, reason],
+    );
+    if (!upd.rows[0]) return res.status(409).json({ success: false, error: "This battle is no longer pending" });
+
+    const opponentName = String(req.user!.name || "Your opponent");
+    const declinedData = {
+      battleId: String(invite.id),
+      opponentUserId: String(userId),
+      opponentName,
+      reason: reason || "",
+    };
+
+    createNotification({
+      userId: invite.challenger_id,
+      type: "social",
+      title: "Battle declined",
+      message: `${opponentName} declined your battle invite.${reason ? ` “${reason}”` : ""}`,
+      metadata: { kind: "battle_declined", battleId: declinedData.battleId },
+    }).catch(() => {});
+
+    sendPushToUsers(
+      [{ userId: invite.challenger_id }],
+      {
+        title: "Battle declined",
+        body: `${opponentName} declined your battle invite.`,
+        data: { type: "battle_declined", ...declinedData },
+      },
+      { inApp: false, type: "battle_declined" },
+    ).catch(() => {});
+
+    const full = await query(`${BATTLE_INVITE_SELECT} WHERE bi.id = $1`, [invite.id]);
+    const battle = decorateBattleInvite(full.rows[0]);
+    emitBattleEvent("battle:declined", [invite.challenger_id], { ...declinedData, battle });
+
+    res.json({ success: true, data: { battle } });
+  } catch (e: any) {
+    console.error("battle invite decline error:", e?.message);
+    res.status(500).json({ success: false, error: "Could not decline the battle" });
+  }
+});
+
+/** Challenger withdraws a still-pending invite. */
+router.post("/battles/:id/cancel", authenticateToken, async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const userId = req.user!.userId;
+    const inviteId = String(req.params.id || "");
+    if (!BATTLE_INVITE_ID_RE.test(inviteId)) return next();
+    const found = await query(`SELECT * FROM live_battle_invites WHERE id = $1 LIMIT 1`, [inviteId]);
+    if (!found.rows[0]) return next();
+    const invite = found.rows[0];
+
+    if (invite.challenger_id !== userId) {
+      return res.status(403).json({ success: false, error: "Only the challenger can cancel this battle" });
+    }
+    if (invite.status !== "pending") {
+      return res.status(409).json({ success: false, error: `This battle was already ${invite.status}` });
+    }
+
+    const upd = await query(
+      `UPDATE live_battle_invites SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP
+        WHERE id = $1 AND status = 'pending' RETURNING *`,
+      [invite.id],
+    );
+    if (!upd.rows[0]) return res.status(409).json({ success: false, error: "This battle is no longer pending" });
+
+    const challengerName = String(req.user!.name || "A streamer");
+    const cancelledData = {
+      battleId: String(invite.id),
+      challengerUserId: String(userId),
+      challengerName,
+    };
+
+    createNotification({
+      userId: invite.opponent_id,
+      type: "social",
+      title: "Battle cancelled",
+      message: `${challengerName} withdrew their battle invite.`,
+      metadata: { kind: "battle_cancelled", battleId: cancelledData.battleId },
+    }).catch(() => {});
+
+    sendPushToUsers(
+      [{ userId: invite.opponent_id }],
+      {
+        title: "Battle cancelled",
+        body: `${challengerName} withdrew their battle invite.`,
+        data: { type: "battle_cancelled", ...cancelledData },
+      },
+      { inApp: false, type: "battle_cancelled" },
+    ).catch(() => {});
+
+    const full = await query(`${BATTLE_INVITE_SELECT} WHERE bi.id = $1`, [invite.id]);
+    const battle = decorateBattleInvite(full.rows[0]);
+    emitBattleEvent("battle:cancelled", [invite.opponent_id], { ...cancelledData, battle });
+
+    res.json({ success: true, data: { battle } });
+  } catch (e: any) {
+    console.error("battle invite cancel error:", e?.message);
+    res.status(500).json({ success: false, error: "Could not cancel the battle" });
+  }
+});
+
+/** Invites addressed to the caller that are still pending (newest first). */
+router.get("/battles/pending", authenticateToken, async (req: AuthenticatedRequest, res) => {
+  try {
+    await expireStaleBattleInvites();
+    const r = await query(
+      `${BATTLE_INVITE_SELECT}
+        WHERE bi.opponent_id = $1 AND bi.status = 'pending'
+        ORDER BY bi.created_at DESC
+        LIMIT 50`,
+      [req.user!.userId],
+    );
+    res.json({ success: true, data: { battles: r.rows.map(decorateBattleInvite) } });
+  } catch (e: any) {
+    console.error("battle pending error:", e?.message);
+    res.status(500).json({ success: false, error: "Could not load pending battles" });
+  }
+});
+
 /** Invite another live streamer to a PK battle (host only). */
 router.post("/:id/battle", authenticateToken, async (req: AuthenticatedRequest, res) => {
   try {
@@ -1914,9 +2487,29 @@ router.post("/:id/battle", authenticateToken, async (req: AuthenticatedRequest, 
     );
 
     createNotification({
-      userId: opponent.host_id, type: "social", title: "⚔️ Battle invite",
+      userId: opponent.host_id, type: "live", title: "⚔️ Battle invite",
       message: `${req.user!.name || "A streamer"} challenged you to a LIVE battle — open your studio to accept.`,
+      actionUrl: `/live/watch?code=${opponent.call_code}`,
+      actionType: "open_battle",
+      metadata: { kind: "battle_invite", battleId: ins.rows[0].id, liveCode: opponent.call_code },
     }).catch(() => {});
+
+    // Deep-link push: tapping the tray notification must OPEN the opponent's
+    // live room (both web service worker and the mobile router read `data`).
+    sendPushToUsers(
+      [{ userId: opponent.host_id }],
+      {
+        title: "⚔️ Battle invite",
+        body: `${req.user!.name || "A streamer"} challenged you to a LIVE battle — tap to open your studio and accept.`,
+        data: {
+          type: "battle_invite",
+          battleId: String(ins.rows[0].id),
+          liveCode: String(opponent.call_code || ""),
+          url: `/live/watch?code=${opponent.call_code}`,
+        },
+      },
+      { inApp: false, type: "battle_invite" },
+    ).catch(() => {});
 
     const full = await query(`${BATTLE_SELECT} WHERE b.id = $1`, [ins.rows[0].id]);
     res.status(201).json({ success: true, data: { battle: decorateBattle(full.rows[0], userId) } });

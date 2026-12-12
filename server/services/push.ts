@@ -630,7 +630,17 @@ export interface PushTarget {
 export async function sendPushToUsers(
   users: PushTarget[],
   payload: PushPayload,
-  options: { inApp?: boolean; type?: string; businessId?: string } = {},
+  options: {
+    inApp?: boolean;
+    type?: string;
+    businessId?: string;
+    /** In-app deep link stored on the notification row ("/metric-ai?support=1…",
+     * "/wallet"…). Clients navigate it when the notification is tapped. Also
+     * opts PERSONAL users (no businessId) into the in-app mirror — without it
+     * the mirror only fires for business users, so personal-app customers never
+     * saw support replies in their notification bell. */
+    actionUrl?: string;
+  } = {},
 ): Promise<{ sent: number; failed: number; users: number }> {
   const { inApp = true, type = "push" } = options;
   let sent = 0;
@@ -641,13 +651,14 @@ export async function sendPushToUsers(
     try {
       if (inApp) {
         const bid = target.businessId || options.businessId;
-        if (bid) {
+        if (bid || options.actionUrl) {
           await createNotification({
-            businessId: bid,
+            businessId: bid ?? null,
             userId: target.userId,
             type,
             title: payload.title,
             message: payload.body,
+            actionUrl: options.actionUrl,
             metadata: payload.data,
           }).catch(() => {});
         }

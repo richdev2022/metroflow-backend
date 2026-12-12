@@ -935,7 +935,13 @@ export const postAgentMessage: RequestHandler = async (req: AuthenticatedAdminRe
             body: truncatePreview(body, 120),
             data: { type: "support_reply", conversationId: id },
           },
-          { inApp: true, type: "support_reply" },
+          {
+            inApp: true,
+            type: "support_reply",
+            // Deep link — the web notification bell / mobile tap lands the
+            // customer straight in this MetricAi support session.
+            actionUrl: `/metric-ai?support=1&conversation=${id}`,
+          },
         );
       } catch (pushError) {
         console.error("support push failed (non-fatal):", pushError);
@@ -1025,7 +1031,11 @@ export const updateConversationStatus: RequestHandler = async (
                 : "Your support conversation has been concluded.",
             data: { type: "support_status", conversationId: id, status },
           },
-          { inApp: true, type: "support_status" },
+          {
+            inApp: true,
+            type: "support_status",
+            actionUrl: `/metric-ai?support=1&conversation=${id}`,
+          },
         );
       } catch (pushError) {
         console.error("support status push failed (non-fatal):", pushError);

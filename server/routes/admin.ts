@@ -1068,35 +1068,89 @@ protectedRouter.get("/revenue", requirePermission('view_dashboard'), async (req,
 
 protectedRouter.get("/wallet/history", requirePermission('view_dashboard'), async (req, res) => {
   try {
-    const walletRes = await query(`SELECT id FROM wallets WHERE business_id IS NULL AND user_id IS NULL`);
-    if (walletRes.rows.length === 0) {
-        return res.json({ success: true, transactions: [] });
-    }
-    const walletId = walletRes.rows[0].id;
+    // PLATFORM LEDGER — aggregates ALL internal (owner-less) wallets. Older
+    // deployments accumulate several internal wallets (one per currency plus
+    // legacy duplicates); the previous implementation picked rows[0] with no
+    // ORDER BY, which silently returned an arbitrary — and often EMPTY —
+    // wallet. That is why this page "stopped returning history". All internal
+    // wallets are now aggregated, paginated and filterable, and the real pool
+    // movements (including <ref>-PLATFORM manual-settlement mirrors, which DO
+    // hit the pool balance) are visible for audit.
+    const page = Math.max(1, parseInt(req.query.page as string) || 1);
+    const perPage = Math.min(Math.max(parseInt((req.query.perPage || req.query.limit) as string) || 100, 1), 200);
+    const offset = (page - 1) * perPage;
+    const direction = String(req.query.direction || "").toLowerCase();
+    const search = String(req.query.search || "").trim();
+    const startDate = req.query.startDate as string;
+    const endDate = req.query.endDate as string;
 
-    // PLATFORM LEDGER = mirror of the provider pool account. Show ONLY rows
-    // that correspond to real pool movements (fundings in, payouts out, vendor
-    // settlements, provider reversals). Internal allocation pairs ("-USER",
-    // "-MERCHANT", revenue mirrors, transfer holds) never touched the pool —
-    // filter them defensively so legacy/un-migrated rows can't pollute the
-    // history either.
+    const walletsRes = await query(
+      `SELECT id, balance, currency, created_at FROM wallets WHERE business_id IS NULL AND user_id IS NULL ORDER BY created_at ASC`
+    );
+    if (walletsRes.rows.length === 0) {
+      return res.json({ success: true, transactions: [], wallets: [], totals: { inflow: 0, outflow: 0 }, pagination: { page, perPage, total: 0, totalPages: 0 } });
+    }
+    const walletIds: string[] = walletsRes.rows.map((w: any) => w.id);
+
+    const params: any[] = [walletIds];
+    const where: string[] = [
+      `t.wallet_id = ANY($1::uuid[])`,
+      `t.transaction_type NOT IN ('fee', 'subscription')`,
+      `t.reference NOT LIKE '%-USER'`,
+      `t.reference NOT LIKE '%-MERCHANT'`,
+      `t.description NOT LIKE 'Platform Wallet Debit for Revenue%'`,
+      `t.description NOT LIKE 'Platform Wallet Credit (Revenue Reversal)%'`,
+      `t.description NOT LIKE 'Platform Wallet Credit for Transfer%'`,
+      `t.description NOT LIKE 'Reversal of platform hold%'`,
+      `t.description NOT IN ('Bill Payment Received', 'Savings Withdrawal Received', 'Subscription Charge Collected')`,
+    ];
+    if (direction === "credit" || direction === "debit") {
+      params.push(direction);
+      where.push(`t.direction = $${params.length}`);
+    }
+    if (search) {
+      params.push(`%${search}%`);
+      where.push(`(t.reference ILIKE $${params.length} OR t.description ILIKE $${params.length})`);
+    }
+    if (startDate) {
+      params.push(startDate);
+      where.push(`t.created_at >= $${params.length}`);
+    }
+    if (endDate) {
+      const endDateTime = new Date(endDate);
+      endDateTime.setHours(23, 59, 59, 999);
+      params.push(endDateTime.toISOString());
+      where.push(`t.created_at <= $${params.length}`);
+    }
+    const whereSql = `WHERE ${where.join(" AND ")}`;
+
+    const totalsRes = await query(
+      `SELECT
+         COALESCE(SUM(CASE WHEN t.direction = 'credit' THEN t.amount END), 0) AS inflow,
+         COALESCE(SUM(CASE WHEN t.direction = 'debit' THEN t.amount END), 0) AS outflow,
+         COUNT(*)::int AS total
+       FROM transactions t ${whereSql}`,
+      params,
+    );
+    const total = totalsRes.rows[0]?.total || 0;
+
     const transactions = await query(
-        `SELECT * FROM transactions 
-         WHERE wallet_id = $1 
-         AND transaction_type NOT IN ('fee', 'subscription')
-         AND reference NOT LIKE '%-USER'
-         AND reference NOT LIKE '%-MERCHANT'
-         AND reference NOT LIKE '%-PLATFORM'
-         AND description NOT LIKE 'Platform Wallet Debit for Revenue%'
-         AND description NOT LIKE 'Platform Wallet Credit (Revenue Reversal)%'
-         AND description NOT LIKE 'Platform Wallet Credit for Transfer%'
-         AND description NOT LIKE 'Reversal of platform hold%'
-         AND description NOT IN ('Bill Payment Received', 'Savings Withdrawal Received', 'Subscription Charge Collected')
-         ORDER BY created_at DESC`,
-        [walletId]
+        `SELECT t.*, w.currency AS wallet_currency
+         FROM transactions t
+         JOIN wallets w ON w.id = t.wallet_id
+         ${whereSql}
+         ORDER BY t.created_at DESC
+         LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+        [...params, perPage, offset],
     );
 
-    res.json({ success: true, transactions: transactions.rows });
+    res.json({
+      success: true,
+      transactions: transactions.rows,
+      wallets: walletsRes.rows.map((w: any) => ({ id: w.id, balance: Number(w.balance), currency: w.currency })),
+      totals: { inflow: Number(totalsRes.rows[0]?.inflow || 0), outflow: Number(totalsRes.rows[0]?.outflow || 0) },
+      pagination: { page, perPage, total, totalPages: Math.ceil(total / perPage) },
+    });
 
   } catch (error) {
     console.error("Get Admin Wallet History Error:", error);
@@ -1883,6 +1937,13 @@ protectedRouter.get("/transactions", requirePermission('view_dashboard'), async 
         const reference = req.query.reference as string;
         const status = req.query.status as string;
         const businessId = req.query.businessId as string;
+        // Additional filters the admin UI sends — silently ignored before,
+        // which made the ledger look broken whenever a filter was used.
+        const userId = req.query.userId as string;
+        const direction = String(req.query.direction || req.query.type || "").toLowerCase();
+        const transactionType = String(req.query.transactionType || req.query.transaction_type || "").trim();
+        const currency = String(req.query.currency || "").trim().toUpperCase();
+        const walletId = req.query.walletId as string;
 
         const params: any[] = [];
         const transactionFilters: string[] = [];
@@ -1915,6 +1976,34 @@ protectedRouter.get("/transactions", requirePermission('view_dashboard'), async 
 
         if (status && status !== 'all') {
             addSharedFilter("t.status = ?", "tq.status = ?", status);
+        }
+
+        if (userId) {
+            addSharedFilter("t.user_id = ?", "tq.initiated_by = ?", userId);
+        }
+
+        if (direction === 'credit' || direction === 'debit') {
+            addSharedFilter("t.direction = ?", "false", direction);
+        }
+
+        if (currency) {
+            addSharedFilter("UPPER(t.currency) = ?", "UPPER(tq.currency) = ?", currency);
+        }
+
+        if (walletId) {
+            addSharedFilter("t.wallet_id = ?", "tq.wallet_id = ?", walletId);
+        }
+
+        if (transactionType) {
+            if (transactionType === 'transfer') {
+                // Transfers live on the transfer_queue side only — exclude the
+                // transactions side entirely (it mirrors them, already deduped).
+                // NOTE: literal conditions (no bind placeholders).
+                transactionFilters.push("false");
+                transferFilters.push("true");
+            } else {
+                addSharedFilter("t.transaction_type = ?", "false", transactionType);
+            }
         }
 
         const transactionWhere = transactionFilters.length
@@ -2015,19 +2104,28 @@ protectedRouter.get("/transactions", requirePermission('view_dashboard'), async 
         `;
         const combinedParams = [...params, perPage, offset];
 
-        const result = await query(combinedQuery, combinedParams);
-
-        // Get total count
-        const countQuery = `
-            WITH combined AS (
+        // Single round trip: the window function counts the FULL filtered set
+        // without re-running the UNION a second time.
+        const result = await query(
+            `WITH combined AS (
                 ${transactionsQuery}
                 UNION ALL
                 ${transfersQuery}
             )
-            SELECT COUNT(*) as total FROM combined
-        `;
-        const countResult = await query(countQuery, params);
-        const total = parseInt(countResult.rows[0].total);
+            SELECT *, COUNT(*) OVER() AS _total FROM combined
+            ORDER BY created_at DESC
+            LIMIT $${limitParam} OFFSET $${offsetParam}`,
+            combinedParams,
+        );
+        let total = result.rows.length ? parseInt(result.rows[0]._total) : 0;
+        if (!result.rows.length && offset === 0) {
+            const countResult = await query(
+                `WITH combined AS (${transactionsQuery} UNION ALL ${transfersQuery})
+                 SELECT COUNT(*) as total FROM combined`,
+                params,
+            );
+            total = parseInt(countResult.rows[0].total);
+        }
 
         res.json({ 
             success: true, 
@@ -2219,11 +2317,17 @@ protectedRouter.get("/transactions/pending-settlement", requirePermission('view_
 protectedRouter.post("/transactions/settle", requirePermission('manage_businesses'), async (req, res) => {
     const client = await pool.connect();
     try {
-        const { reference, force } = req.body;
-        
+        const { reference, force, reason, confirm_real_payment } = req.body;
+
         if (!reference) {
             client.release();
             return res.status(400).json({ success: false, error: "Reference is required" });
+        }
+        if (!reason || String(reason).trim().length < 4) {
+            client.release();
+            // Required so the ledger history reflects WHY a settlement happened
+            // (the ₦50M phantom balance on a QA account had no such trail).
+            return res.status(400).json({ success: false, error: "A settlement reason (min 4 chars) is required — it is written to the ledger for audit" });
         }
 
         // 1. Fetch Transaction
@@ -2233,6 +2337,19 @@ protectedRouter.post("/transactions/settle", requirePermission('manage_businesse
             return res.status(404).json({ success: false, error: "Transaction not found" });
         }
         const transaction = txRes.rows[0];
+
+        // 1b. PHANTOM-CREDIT GUARD — pending 'invoice' rows are written BEFORE
+        // any real payment arrives (the payer may never complete checkout).
+        // Settling one without a real payment created ₦50M out of thin air on
+        // production. Require the admin to explicitly confirm a real payment
+        // (or use force) before such a row may be settled.
+        if (transaction.transaction_type === 'invoice' && transaction.status === 'pending' && !force && !confirm_real_payment) {
+            client.release();
+            return res.status(409).json({
+                success: false,
+                error: "This is a PENDING invoice credit — no webhook has confirmed a real payment. Pass confirm_real_payment: true only after verifying the money actually arrived, or use force.",
+            });
+        }
 
         // 2. Check/Create Settlement Record
         let settlementRes = await query(`SELECT * FROM settlements WHERE transaction_id = $1`, [transaction.id]);
@@ -2261,7 +2378,7 @@ protectedRouter.post("/transactions/settle", requirePermission('manage_businesse
                   userWalletId = wRes.rows[0].id;
              }
         }
-        
+
         if (!userWalletId) {
              client.release();
              return res.status(400).json({ success: false, error: "User wallet not found for this transaction" });
@@ -2270,14 +2387,38 @@ protectedRouter.post("/transactions/settle", requirePermission('manage_businesse
         // 4. Atomic Settlement Execution
         await client.query('BEGIN');
 
-        // Check Platform Wallet
-        const platformWalletRes = await client.query(`SELECT id FROM wallets WHERE business_id IS NULL AND user_id IS NULL`);
+        // Platform wallet — resolve deterministically for the transaction's
+        // currency (multiple internal wallets exist; rows[0] used to pick an
+        // arbitrary one and could debit a wallet unrelated to this currency).
+        const txCurrency = (transaction.currency || 'NGN').toUpperCase();
+        const platformWalletRes = await client.query(
+            `SELECT id, balance FROM wallets
+              WHERE business_id IS NULL AND user_id IS NULL
+              ORDER BY (UPPER(currency) = $1) DESC, created_at ASC
+              LIMIT 1`,
+            [txCurrency]
+        );
         let platformWalletId;
+        let platformBalance = 0;
         if (platformWalletRes.rows.length === 0) {
-             const newWallet = await client.query(`INSERT INTO wallets (status, currency) VALUES ('active', 'NGN') RETURNING id`);
+             const newWallet = await client.query(`INSERT INTO wallets (status, currency) VALUES ('active', $1) RETURNING id, balance`, [txCurrency]);
              platformWalletId = newWallet.rows[0].id;
         } else {
              platformWalletId = platformWalletRes.rows[0].id;
+             platformBalance = Number(platformWalletRes.rows[0].balance || 0);
+        }
+
+        // 4b. PLATFORM FUNDS GUARD — the platform wallet is the pool that
+        // funds manual settlements. Crediting a user more than the pool holds
+        // creates unbacked money (the pool went to −₦50.5M this way). Block
+        // unless the admin explicitly forces it with a recorded reason.
+        if (Number(transaction.amount) > platformBalance && !force) {
+            await client.query('ROLLBACK');
+            client.release();
+            return res.status(409).json({
+                success: false,
+                error: `Platform pool has insufficient funds: balance ${txCurrency} ${platformBalance.toLocaleString()} < amount ${txCurrency} ${Number(transaction.amount).toLocaleString()}. Settling would create unbacked money. Verify a real payment, fund the pool, or pass force: true (recorded in the audit log).`,
+            });
         }
 
         // Check if Platform was already debited for this specific transaction
@@ -2289,14 +2430,14 @@ protectedRouter.post("/transactions/settle", requirePermission('manage_businesse
 
         let creditUser = false;
         let debitPlatform = false;
-        let settlementNote = "Manual Settlement";
+        let settlementNote = `Manual Settlement — ${String(reason).trim().slice(0, 200)}`;
 
         if (platformDebited) {
              // Platform already debited. Likely partial failure where User wasn't credited.
              // We MUST credit user to fix the state.
              creditUser = true;
              settlementNote += " (Fix: User Credit Only)";
-             
+
              // Safety check: If transaction was success, maybe user WAS credited?
              // But if admin is running this, we assume they verified user wasn't credited.
              // If 'force' is not used, we warn if it looks suspicious.
@@ -2308,14 +2449,14 @@ protectedRouter.post("/transactions/settle", requirePermission('manage_businesse
         } else {
              // Platform NOT debited.
              debitPlatform = true;
-             
+
              if (transaction.status === 'success') {
                   // Transaction is success, but Platform not debited.
                   // This implies User was credited (normal flow) but Platform debit failed or wasn't done.
                   // So we only debit platform.
                   creditUser = false;
                   settlementNote += " (Fix: Platform Debit Only)";
-                  
+
                   if (force) {
                        creditUser = true; // Force credit user too
                        settlementNote += " + Force Credit";
@@ -2324,6 +2465,7 @@ protectedRouter.post("/transactions/settle", requirePermission('manage_businesse
                   // Transaction is pending/failed. Full settlement needed.
                   creditUser = true;
                   settlementNote += " (Full)";
+                  if (force) settlementNote += " + Force (platform funds guard bypassed)";
              }
         }
 
@@ -2367,8 +2509,20 @@ protectedRouter.post("/transactions/settle", requirePermission('manage_businesse
         await client.query('COMMIT');
         client.release();
 
-        res.json({ 
-            success: true, 
+        // AUDIT — every manual settlement is written to the audit trail with
+        // the admin identity, the reason and whether the funds guard was
+        // bypassed, so the ledger history always explains why money moved.
+        logAuditEvent({
+            userId: (req as any).admin?.id || null,
+            action: "transaction.manual_settle",
+            entityType: "transaction",
+            entityId: transaction.id,
+            oldValues: { status: transaction.status, platform_balance_before: platformBalance },
+            newValues: { reference, amount: transaction.amount, currency: txCurrency, note: settlementNote, forced: !!force },
+        }).catch(() => {});
+
+        res.json({
+            success: true,
             message: "Transaction settled successfully",
             details: settlementNote
         });

@@ -10,6 +10,13 @@ import * as prestmit from "../../../services/prestmit";
 import * as sogo from "../../../services/sogo";
 import { userSafeErr } from "../user-safe-errors";
 import { getActiveProvider } from "../provider-routing";
+import {
+  resolveBuyRoute,
+  resolveSellRoute,
+  quoteBuyOn,
+  getSellRateTable,
+  getRoutingConfig,
+} from "../giftcard-routing";
 import { upload } from "../../../middleware/upload";
 import { createNotification } from "../../../services/notifications";
 import { maybeApplyRoundUp } from "./roundup";
@@ -119,6 +126,9 @@ export async function ensureGiftcardRoutesSchema(): Promise<void> {
   await query(`ALTER TABLE giftcard_buy_orders ADD COLUMN IF NOT EXISTS provider VARCHAR(20)`);
   await query(`UPDATE giftcard_sell_trades SET provider = 'prestmit' WHERE provider IS NULL`);
   await query(`UPDATE giftcard_buy_orders SET provider = 'prestmit' WHERE provider IS NULL`);
+  // settled_at was referenced by live UPDATE statements but never declared —
+  // every Sogo buy completion / cron sweep failed with "column does not exist".
+  await query(`ALTER TABLE giftcard_buy_orders ADD COLUMN IF NOT EXISTS settled_at TIMESTAMP`);
 }
 
 async function ensureSchema() {
@@ -158,8 +168,10 @@ router.get("/status", authenticateToken, async (_req: AuthenticatedRequest, res)
         sandbox: prestmit.isPrestmitSandbox(),
         key_kind: prestmit.prestmitKeyKind(),
         provider_host: prestmit.prestmitBaseUrl(),
+        pin_configured: !!process.env.PRESTMIT_ACCOUNT_PIN,
       },
       sogo: sogo.sandboxInfo(),
+      routing: await getRoutingConfig(),
     },
   });
 });
@@ -377,14 +389,18 @@ router.get("/sell/history", authenticateToken, checkSubscriptionStatus, async (r
 });
 
 router.post("/sell", authenticateToken, requirePersonalKyc(), checkSubscriptionStatus, uploadCardMedia, async (req: AuthenticatedRequest, res) => {
-  const provider = await activeGiftcardProvider();
+  // The catalog entry the client selected belongs to THIS provider; routing
+  // may still move the trade to the other provider (auto best-rate / manual /
+  // per-product overrides).
+  const catalogProvider = await activeGiftcardProvider();
+  let provider: string = catalogProvider;
   try {
     if (!(await assertPersonalService(res, "giftcards"))) return;
     const userId = req.user!.userId;
     const amount = Number(req.body?.amount);
     const payoutMethod = String(req.body?.payout_method || "NAIRA").toUpperCase();
     const comments = req.body?.comments ? String(req.body.comments).slice(0, 1000) : undefined;
-    const rawId = String(req.body?.giftcard_id || "").trim();
+    let rawId = String(req.body?.giftcard_id || "").trim();
     if (!rawId || !Number.isFinite(amount) || amount <= 0) {
       return res.status(400).json({ success: false, error: "giftcard_id and a positive amount are required" });
     }
@@ -426,16 +442,49 @@ router.post("/sell", authenticateToken, requirePersonalKyc(), checkSubscriptionS
     const reference = genRef("MF-GCS");
     let giftcardName = `Gift card ${rawId}`;
 
+    // ---- PROVIDER ROUTING (sell) ------------------------------------------
+    // resolveSellRoute may switch this trade to the other provider when that
+    // provider pays a better rate (auto), when the configured provider is
+    // down (failover), or when the admin pinned this product.
+    const cardTypeRaw = String(req.body?.card_type || "").trim().toLowerCase();
+    const cardType = (cardTypeRaw === "physical" ? "physical" : "ecode") as "ecode" | "physical";
+    const cardCountry = String(req.body?.card_country || "").trim().toUpperCase();
+    let cardCurrency = String(req.body?.card_currency || "").trim().toUpperCase();
+    const subType = req.body?.sub_type ? String(req.body.sub_type).trim() : undefined;
+    const ecode = req.body?.additional_info ? String(req.body.additional_info).trim() : undefined;
+    if (catalogProvider === "sogo" || catalogProvider === "prestmit") {
+      try {
+        let hintCountry: string | null = cardCountry || null;
+        let hintForm: string | null = cardTypeRaw || null;
+        if (catalogProvider === "prestmit" && (!hintCountry || !hintForm)) {
+          const entry = (await getSellRateTable().catch(() => null as any))?.prestmit.find((r) => r.id === String(rawId));
+          if (entry) {
+            hintCountry = hintCountry || entry.country || null;
+            hintForm = hintForm || entry.form || null;
+          }
+        }
+        const sellRoute = await resolveSellRoute({
+          ownerProvider: catalogProvider as "sogo" | "prestmit",
+          productId: rawId,
+          country: hintCountry,
+          form: hintForm,
+        });
+        if (sellRoute.provider !== catalogProvider && sellRoute.provider !== "simulator") {
+          console.log(`[giftcards] sell ${reference}: routed ${catalogProvider} → ${sellRoute.provider} (${sellRoute.reason})`);
+          provider = sellRoute.provider;
+          rawId = sellRoute.productId;
+          if (sellRoute.name) giftcardName = sellRoute.name;
+        }
+      } catch (routeError: any) {
+        console.warn("[giftcards] sell routing failed — staying on catalog provider:", routeError?.message);
+      }
+    }
+
     if (provider === "sogo") {
       // ---- SOGO SELL (slug-based; ecode needs the code text, physical needs images) ----
-      const cardType = String(req.body?.card_type || "").toLowerCase() === "physical" ? "physical" : "ecode";
-      const cardCountry = String(req.body?.card_country || "").trim().toUpperCase();
-      const cardCurrency = String(req.body?.card_currency || "").trim().toUpperCase();
-      const subType = req.body?.sub_type ? String(req.body.sub_type).trim() : undefined;
-      const ecode = req.body?.additional_info ? String(req.body.additional_info).trim() : undefined;
       const images = stored.filter((s) => s.buffer);
-      if (!cardCountry || !cardCurrency) {
-        return res.status(400).json({ success: false, error: "card_country and card_currency are required (from the card's catalog entry)" });
+      if (!cardCountry) {
+        return res.status(400).json({ success: false, error: "card_country is required (from the card's catalog entry)" });
       }
       if (cardType === "ecode" && !ecode) {
         return res.status(400).json({ success: false, error: "additional_info (the e-code text) is required for e-code cards" });
@@ -450,6 +499,12 @@ router.post("/sell", authenticateToken, requirePersonalKyc(), checkSubscriptionS
         return res.status(400).json({ success: false, error: `Unknown gift card brand "${rawId}" — refresh the catalog and try again` });
       }
       giftcardName = String(brand.name || rawId);
+      // Card currency may be absent when routing switched the trade here from
+      // a Prestmit catalog entry — derive it from the brand's country list.
+      if (!cardCurrency) {
+        const cc = (brand.countries || []).find((x: any) => String(x?.code || x?.country_code || "").toUpperCase() === cardCountry);
+        cardCurrency = String(cc?.currency || cc?.currency_code || "USD").toUpperCase();
+      }
 
       const dbInsert = await query(
         `INSERT INTO giftcard_sell_trades
@@ -791,9 +846,11 @@ router.get("/buy/catalog", authenticateToken, checkSubscriptionStatus, async (re
     }
 
     // ---- Prestmit (legacy shape preserved) --------------------------------
+    // Config V2 is the CURRENT endpoint (plain /config is deprecated by
+    // Prestmit) — fall back to v1 for accounts that have not been migrated.
     const [cfg, catalogPage] = await Promise.all([
-      prestmit.buyConfig().catch(() => null),
-      prestmit.fetchBuyableGiftcards({ currencyCode: countryFilter || undefined, page, perPage }),
+      prestmit.buyConfigV2().catch(() => prestmit.buyConfig().catch(() => null)),
+      prestmit.fetchBuyableGiftcards({ currencyCode: countryFilter || undefined, page, perPage, title: search || undefined }),
     ]);
     let cards: any[] = catalogPage?.data || catalogPage?.availableGiftCards || [];
     if (search) {
@@ -859,10 +916,24 @@ router.get("/buy/countries", authenticateToken, checkSubscriptionStatus, async (
       const countries = await sogo.giftcardBuyCountries();
       return res.json({ success: true, provider, countries });
     }
-    // Prestmit buyable regions derive from the catalog.
-    const data = await prestmit.sellRateCalculatorData().catch(() => null);
-    const countries = Array.from(new Set((data?.sellableGiftcards || []).map((s: any) => s.country).filter(Boolean)));
-    return res.json({ success: true, provider, countries: countries.map((c: any) => ({ country_code: c, country_name: c })) });
+    // Prestmit buyable regions derive from the BUY catalog
+    // (fetch-buyable-giftcards exposes region objects; a few bounded pages
+    // cover the whole catalog — sell-rate data must NOT be used for buy).
+    const seen = new Map<string, { country_code: string; country_name: string }>();
+    for (let p = 1; p <= 3; p++) {
+      const pageData = await prestmit.fetchBuyableGiftcards({ page: p, perPage: 25 }).catch(() => null);
+      const cards = pageData?.data || [];
+      for (const c of cards || []) {
+        for (const r of c.regions || []) {
+          const code = String(r?.code || "").toUpperCase();
+          if (code && !seen.has(code)) seen.set(code, { country_code: code, country_name: String(r?.name || code) });
+        }
+      }
+      const lastPage = Number(pageData?.meta?.last_page || 1);
+      if (p >= lastPage) break;
+    }
+    const countries = Array.from(seen.values());
+    return res.json({ success: true, provider, countries });
   } catch (e: any) {
     console.error("gc buy countries error:", e?.message);
     res.status(502).json({ success: false, error: userSafeErr(provider === "prestmit" ? prestmit.prestmitErr(e) : sogo.sogoErr(e)) });
@@ -872,7 +943,7 @@ router.get("/buy/countries", authenticateToken, checkSubscriptionStatus, async (
 // Contract note: the personal-web client reads the quote from r.data ITSELF
 // (no data wrapper) — { partner_total, fee, total, isAvailable }.
 router.post("/buy/calculate", authenticateToken, checkSubscriptionStatus, async (req: AuthenticatedRequest, res) => {
-  const provider = await activeGiftcardProvider();
+  let provider = await activeGiftcardProvider();
   try {
     const sku = String(req.body?.giftCardSKU || "").trim();
     const price = Number(req.body?.price);
@@ -883,10 +954,19 @@ router.post("/buy/calculate", authenticateToken, checkSubscriptionStatus, async 
     let naira = 0;
     let available = true;
     let raw: any = null;
-    if (provider === "sogo") {
+    // ROUTING (buy): the engine quotes every healthy configured provider and
+    // picks the LOWEST partner cost (auto mode), honours manual / per-product
+    // overrides, and reports the winning provider so the UI can badge it.
+    const route = await resolveBuyRoute(sku, price, quantity);
+    if (route.provider !== "simulator") provider = route.provider;
+    if (route.quote?.ok && Number(route.quote.partner_total) > 0) {
+      raw = route.quote.raw;
+      naira = Number(route.quote.partner_total);
+      available = route.quote.isAvailable !== false;
+    } else if (provider === "sogo") {
       raw = await sogo.giftcardBuyCalculate(Number(sku), price, quantity);
       naira = Number(raw?.total_price_ngn ?? 0);
-    } else {
+    } else if (provider === "prestmit") {
       const [q, ok] = await Promise.all([
         prestmit.buyCalculate(Number(sku), price, quantity),
         prestmit.buyCheckAvailability(Number(sku), price, quantity).catch(() => true),
@@ -898,7 +978,7 @@ router.post("/buy/calculate", authenticateToken, checkSubscriptionStatus, async 
     const feePct = await buyFeePercent();
     const fee = Math.round(naira * (feePct / 100) * 100) / 100;
     const total = Math.round((naira + fee) * 100) / 100;
-    res.json({ ...raw, partner_total: naira, fee, total, isAvailable: available && raw?.isAvailable !== false });
+    res.json({ ...raw, provider, partner_total: naira, fee, total, isAvailable: available && raw?.isAvailable !== false });
   } catch (e: any) {
     console.error("gc calculate error:", e?.message);
     res.status(502).json({ success: false, error: userSafeErr(provider === "prestmit" ? prestmit.prestmitErr(e) : sogo.sogoErr(e)) });
@@ -906,7 +986,7 @@ router.post("/buy/calculate", authenticateToken, checkSubscriptionStatus, async 
 });
 
 router.post("/buy", authenticateToken, requirePersonalKyc(), checkSubscriptionStatus, async (req: AuthenticatedRequest, res) => {
-  const provider = await activeGiftcardProvider();
+  let provider = await activeGiftcardProvider();
   try {
     if (!(await assertPersonalService(res, "giftcards"))) return;
     await ensureSchema();
@@ -951,23 +1031,14 @@ router.post("/buy", authenticateToken, requirePersonalKyc(), checkSubscriptionSt
     }
 
     // ---- Quote + fee (exact provider total — never trust client math) ----
-    let partnerTotal = 0;
-    if (provider === "sogo") {
-      const q = await sogo.giftcardBuyCalculate(Number(sku), price, quantity);
-      partnerTotal = Number(q?.total_price_ngn ?? 0);
-    } else if (provider === "prestmit") {
-      const [q, ok] = await Promise.all([
-        prestmit.buyCalculate(Number(sku), price, quantity),
-        prestmit.buyCheckAvailability(Number(sku), price, quantity).catch(() => true),
-      ]);
-      if (!ok || q?.isAvailable === false) {
-        return res.status(400).json({ success: false, error: "This gift card is currently out of stock" });
-      }
-      partnerTotal = Number(q?.NAIRA ?? q?.totalPaymentAmount ?? 0);
-    } else {
-      // simulator — FX-ish estimate
-      partnerTotal = Math.round(price * quantity * 1550);
+    // ROUTING (buy): auto best-rate / manual / per-product overrides resolve
+    // the provider AND its live quote in one shot.
+    const route = await resolveBuyRoute(sku, price, quantity);
+    if (route.provider !== "simulator") provider = route.provider;
+    if (route.quote?.isAvailable === false) {
+      return res.status(400).json({ success: false, error: "This gift card is currently out of stock" });
     }
+    let partnerTotal = Number(route.quote?.partner_total ?? 0);
     if (!(partnerTotal > 0)) {
       return res.status(400).json({ success: false, error: "Could not price this order — check the card and try again" });
     }
@@ -997,12 +1068,17 @@ router.post("/buy", authenticateToken, requirePersonalKyc(), checkSubscriptionSt
     );
     const orderId = dbInsert.rows[0].id;
 
+    // Money currently held for this order. When a fallback provider quotes a
+    // different total, the hold is refunded + re-debited at the exact amount.
+    let chargedTotal = total;
+    let chargedFee = fee;
+
     const refundAndFail = async (message: string) => {
-      await creditWallet(wallet.id, total);
+      await creditWallet(wallet.id, chargedTotal);
       await insertTransaction({
         userId, businessId: wallet.business_id, walletId: wallet.id,
         reference: `${reference}-REFUND`, type: "credit", transactionType: "giftcard_buy_refund",
-        amount: total, currency: wallet.currency, description: `Refund — gift card order failed`,
+        amount: chargedTotal, currency: wallet.currency, description: `Refund — gift card order failed`,
       });
       await query(
         `UPDATE giftcard_buy_orders SET status = 'failed', failure_reason = $2, refunded_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
@@ -1010,90 +1086,163 @@ router.post("/buy", authenticateToken, requirePersonalKyc(), checkSubscriptionSt
       );
     };
 
-    try {
-      if (provider === "sogo") {
-        // Slippage guard: expected_amount_ngn = the exact calculate total.
-        const result = await sogo.giftcardBuy({
-          product_id: Number(sku), amount: price, quantity,
-          expected_amount_ngn: partnerTotal, reference,
-        });
-        const d = result?.transaction || result || {};
-        const status = sogo.sogoStatus(d) || "processing";
-        const mapped = ["completed", "processing", "refunded", "cancelled", "failed"].includes(status) ? status : "processing";
-        const codes = mapped === "completed" ? (d.gift_card_codes || d.codes || null) : null;
-        await query(
-          `UPDATE giftcard_buy_orders SET provider_reference = $2, status = $3, provider_response = $4::jsonb,
-           card_codes = $5::jsonb, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
-          [orderId, d.reference || reference, mapped, JSON.stringify(result), codes ? JSON.stringify(codes) : null],
-        );
-        if (mapped === "refunded" || mapped === "cancelled" || mapped === "failed") {
-          await refundAndFail(String(d.failure_reason || "The partner rejected this order"));
-          return res.status(502).json({ success: false, error: `${d.failure_reason || "The partner rejected this order"} — your wallet has been refunded.` });
-        }
-        if (fee > 0) creditRevenueWallet(fee, "NGN", reference, "Gift card buy fee", "giftcards").catch(() => {});
-        // ROUND-UP AUTO-SAVE: spare change on the completed NGN purchase.
-        // Best-effort — maybeApplyRoundUp never throws.
-        maybeApplyRoundUp({ userId, amount: total, sourceType: "giftcard", sourceReference: reference });
-        return res.status(201).json({
-          success: true,
-          provider,
-          message: mapped === "completed" ? "Purchase complete — codes delivered!" : "Order placed — codes arrive as soon as fulfilment completes.",
-          data: { reference: d.reference || reference, status: mapped },
-        });
-      }
-
-      if (provider === "prestmit") {
-        const accountPin = process.env.PRESTMIT_ACCOUNT_PIN || "";
-        if (!accountPin) {
-          await refundAndFail("Prestmit account PIN not configured");
-          return res.status(503).json({
-            success: false, code: "PRESTMIT_PIN_MISSING",
-            error: "Gift card purchases are being set up — the partner account PIN is not configured yet. Your wallet has been refunded.",
-          });
-        }
-        const result = await prestmit.createBuyTrade({
-          giftCardSKU: Number(sku), price, quantity, paymentMethod: "NAIRA",
-          accountPin, uniqueIdentifier: reference,
-        });
-        if (!result.ok) throw new Error(result.message || "Buy trade rejected");
-        const d = result.raw?.data || result.raw || {};
-        const status = String(d.status || "PENDING").toLowerCase();
-        const codes = status === "completed" ? (d.cardCodes || d.codes || null) : null;
-        await query(
-          `UPDATE giftcard_buy_orders SET provider_reference = $2, status = $3, provider_response = $4::jsonb,
-           card_codes = $5::jsonb, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
-          [orderId, result.reference || null, status, JSON.stringify(result.raw || result), codes ? JSON.stringify(codes) : null],
-        );
-        if (fee > 0) creditRevenueWallet(fee, "NGN", reference, "Gift card buy fee", "giftcards").catch(() => {});
-        // ROUND-UP AUTO-SAVE: spare change on the completed NGN purchase.
-        maybeApplyRoundUp({ userId, amount: total, sourceType: "giftcard", sourceReference: reference });
-        return res.status(201).json({
-          success: true,
-          provider,
-          message: status === "completed" ? "Purchase complete — codes delivered!" : "Order placed — codes arrive as soon as fulfilment completes.",
-          data: { reference: result.reference || reference, status },
-        });
-      }
-
-      // ---- SIMULATOR ----
-      const codes = [{ code: `SIM-${Date.now()}`, pin: "1234", serial: `SIMSERIAL-${reference}` }];
-      await query(
-        `UPDATE giftcard_buy_orders SET provider_reference = $2, status = 'completed', provider_response = $3::jsonb,
-         card_codes = $4::jsonb, settled_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
-        [orderId, `SIM-${reference}`, JSON.stringify({ simulator: true }), JSON.stringify(codes)],
-      );
-      if (fee > 0) creditRevenueWallet(fee, "NGN", reference, "Gift card buy fee", "giftcards").catch(() => {});
-      // ROUND-UP AUTO-SAVE: spare change on the completed NGN purchase.
-      maybeApplyRoundUp({ userId, amount: total, sourceType: "giftcard", sourceReference: reference });
-      return res.status(201).json({
-        success: true, provider,
-        message: "Purchase complete — codes delivered!",
-        data: { reference, status: "completed" },
+    const settleWalletFor = async (nextPartner: number, nextFee: number, nextTotal: number, attempt: string): Promise<boolean> => {
+      if (Math.abs(nextTotal - chargedTotal) < 0.01) return true;
+      await creditWallet(wallet.id, chargedTotal);
+      await insertTransaction({
+        userId, businessId: wallet.business_id, walletId: wallet.id,
+        reference: `${reference}-REPRICE`, type: "credit", transactionType: "giftcard_buy_reprice",
+        amount: chargedTotal, currency: wallet.currency,
+        description: `Order re-routed to ${attempt} — original hold released`,
       });
-    } catch (providerError: any) {
-      await refundAndFail(providerError?.message || providerError);
-      return res.status(502).json({ success: false, error: String(providerError?.message || providerError) });
+      if (!(await debitWallet(wallet.id, nextTotal))) return false;
+      await insertTransaction({
+        userId, businessId: wallet.business_id, walletId: wallet.id,
+        reference: `${reference}-R2`, type: "debit", transactionType: "giftcard_buy",
+        amount: nextTotal, currency: wallet.currency, fee: nextFee,
+        description: `Gift card purchase — ${giftcardName} ×${quantity} (provider ${attempt})`,
+      });
+      chargedTotal = nextTotal;
+      chargedFee = nextFee;
+      await query(
+        `UPDATE giftcard_buy_orders SET fee = $2, total_charged = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+        [orderId, nextFee, nextTotal],
+      );
+      return true;
+    };
+
+    // Candidate providers: routing winner first, then every other CONFIGURED
+    // real provider — downtime/rejection on the winner auto-switches to the
+    // next. The simulator is only used when routing explicitly resolved it
+    // (nothing else configured) — never as a silent money fallback.
+    const candidates: string[] = [];
+    if (route.provider === "simulator") {
+      candidates.push("simulator");
+    } else {
+      candidates.push(route.provider);
+      for (const p of ["sogo", "prestmit"] as const) {
+        const configured = p === "sogo" ? sogo.isSogoConfigured() : prestmit.isPrestmitConfigured();
+        if (configured && !candidates.includes(p)) candidates.push(p);
+      }
     }
+
+    let lastError: any = (route.quote && !route.quote.ok && route.quote.error) ? new Error(route.quote.error) : null;
+    let success: { provider: string; payload: { reference: string; status: string; message: string } } | null = null;
+
+    for (const attempt of candidates) {
+      try {
+        let quote = attempt === route.provider ? route.quote : null;
+        if (!quote || !quote.ok || !(Number(quote.partner_total) > 0)) {
+          const fresh = await quoteBuyOn(attempt as any, sku, price, quantity);
+          if (!fresh.ok || !(Number(fresh.partner_total) > 0)) {
+            lastError = new Error(fresh.error || `${attempt} could not price this order`);
+            continue;
+          }
+          quote = fresh;
+        }
+        const attemptPartner = Number(quote.partner_total);
+        const attemptFee = Math.round(attemptPartner * (feePct / 100) * 100) / 100;
+        const attemptTotal = Math.round((attemptPartner + attemptFee) * 100) / 100;
+        if (!(await settleWalletFor(attemptPartner, attemptFee, attemptTotal, attempt))) {
+          lastError = new Error("Insufficient wallet balance for the best available provider");
+          break;
+        }
+
+        if (attempt === "sogo") {
+          // Slippage guard: expected_amount_ngn = the exact quote for THIS provider.
+          const result = await sogo.giftcardBuy({
+            product_id: Number(sku), amount: price, quantity,
+            expected_amount_ngn: attemptPartner, reference,
+          });
+          const d = result?.transaction || result || {};
+          const status = sogo.sogoStatus(d) || "processing";
+          const mapped = ["completed", "processing", "refunded", "cancelled", "failed"].includes(status) ? status : "processing";
+          if (mapped === "refunded" || mapped === "cancelled" || mapped === "failed") {
+            lastError = new Error(String(d.failure_reason || `The partner rejected this order (${mapped})`));
+            continue; // AUTO-SWITCH: try the next provider
+          }
+          const codes = mapped === "completed" ? (d.gift_card_codes || d.codes || null) : null;
+          await query(
+            `UPDATE giftcard_buy_orders SET provider = 'sogo', provider_reference = $2, status = $3, provider_response = $4::jsonb,
+             card_codes = $5::jsonb, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+            [orderId, d.reference || reference, mapped, JSON.stringify(result), codes ? JSON.stringify(codes) : null],
+          );
+          success = {
+            provider: "sogo",
+            payload: {
+              reference: d.reference || reference, status: mapped,
+              message: mapped === "completed" ? "Purchase complete — codes delivered!" : "Order placed — codes arrive as soon as fulfilment completes.",
+            },
+          };
+          break;
+        }
+
+        if (attempt === "prestmit") {
+          const accountPin = process.env.PRESTMIT_ACCOUNT_PIN || "";
+          if (!accountPin) {
+            lastError = new Error("PRESTMIT_PIN_MISSING");
+            continue; // try the next configured provider instead of failing outright
+          }
+          const result = await prestmit.createBuyTrade({
+            giftCardSKU: Number(sku), price, quantity, paymentMethod: "NAIRA",
+            accountPin, uniqueIdentifier: reference,
+            twoFactorCode: (req.body?.two_factor_code || req.body?.["2fa_code"] || null) as string | null,
+          });
+          if (!result.ok) {
+            lastError = new Error(result.message || "Buy trade rejected");
+            continue; // AUTO-SWITCH: try the next provider
+          }
+          const d = result.raw?.data || result.raw || {};
+          const status = String(d.status || "PENDING").toLowerCase();
+          const codes = status === "completed" ? (d.cardCodes || d.codes || null) : null;
+          await query(
+            `UPDATE giftcard_buy_orders SET provider = 'prestmit', provider_reference = $2, status = $3, provider_response = $4::jsonb,
+             card_codes = $5::jsonb, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+            [orderId, result.reference || null, status, JSON.stringify(result.raw || result), codes ? JSON.stringify(codes) : null],
+          );
+          success = {
+            provider: "prestmit",
+            payload: {
+              reference: result.reference || reference, status,
+              message: status === "completed" ? "Purchase complete — codes delivered!" : "Order placed — codes arrive as soon as fulfilment completes.",
+            },
+          };
+          break;
+        }
+
+        // ---- SIMULATOR (only when routing resolved it) ----
+        const codes = [{ code: `SIM-${Date.now()}`, pin: "1234", serial: `SIMSERIAL-${reference}` }];
+        await query(
+          `UPDATE giftcard_buy_orders SET provider = 'simulator', provider_reference = $2, status = 'completed', provider_response = $3::jsonb,
+           card_codes = $4::jsonb, settled_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+          [orderId, `SIM-${reference}`, JSON.stringify({ simulator: true }), JSON.stringify(codes)],
+        );
+        success = { provider: "simulator", payload: { reference, status: "completed", message: "Purchase complete — codes delivered!" } };
+        break;
+      } catch (attemptError: any) {
+        lastError = attemptError;
+        continue;
+      }
+    }
+
+    if (!success) {
+      await refundAndFail(String(lastError?.message || lastError || "All gift card providers failed this order"));
+      const code = String(lastError?.message || "") === "PRESTMIT_PIN_MISSING" ? "PRESTMIT_PIN_MISSING" : undefined;
+      return res.status(502).json({
+        success: false, code,
+        error: `${String(lastError?.message || lastError || "Could not complete this purchase")} — your wallet has been refunded.`,
+      });
+    }
+
+    if (chargedFee > 0) creditRevenueWallet(chargedFee, "NGN", reference, "Gift card buy fee", "giftcards").catch(() => {});
+    // ROUND-UP AUTO-SAVE: spare change on the completed NGN purchase.
+    maybeApplyRoundUp({ userId, amount: chargedTotal, sourceType: "giftcard", sourceReference: reference });
+    return res.status(201).json({
+      success: true,
+      provider: success.provider,
+      message: success.payload.message,
+      data: success.payload,
+    });
   } catch (e: any) {
     console.error("gc buy error:", e?.message);
     res.status(500).json({ success: false, error: "Could not complete purchase" });
@@ -1206,6 +1355,78 @@ export async function processSogoGiftcardSync(): Promise<void> {
     }
   } catch (e: any) {
     console.warn("[giftcards] sogo sync failed:", e?.message);
+  }
+}
+
+/**
+ * Background sweep for PRESTMIT giftcard trades (runs alongside the Sogo
+ * sweep from the index.ts poller): settle sell trades (credit wallets when
+ * Prestmit approves) and complete/refund buy orders from live state — the
+ * webhook path alone is not reliable enough to leave Prestmit trades pending
+ * forever when an event is missed.
+ */
+export async function processPrestmitGiftcardSync(): Promise<void> {
+  if (!prestmit.isPrestmitConfigured()) return;
+  try {
+    const sells = await query(
+      `SELECT id FROM giftcard_sell_trades WHERE provider = 'prestmit' AND status IN ('pending','processing') ORDER BY created_at ASC LIMIT 25`,
+    );
+    for (const t of sells.rows) {
+      await settleSellTradeFromProvider(t.id).catch(() => {});
+    }
+    const buys = await query(
+      `SELECT id, provider_reference FROM giftcard_buy_orders
+        WHERE provider = 'prestmit' AND status IN ('pending','processing') AND provider_reference IS NOT NULL
+        ORDER BY created_at ASC LIMIT 25`,
+    );
+    for (const b of buys.rows) {
+      try {
+        const history = await prestmit.buyHistory({ referenceOrID: b.provider_reference });
+        const match = Array.isArray(history) ? history.find((t: any) => String(t.reference) === String(b.provider_reference)) : null;
+        if (!match) continue;
+        const status = String(match.status || "").toUpperCase();
+        if (status === "COMPLETED" || status === "SUCCESS") {
+          let codes: any = null;
+          try {
+            const remote = await prestmit.fetchCardCodes(b.provider_reference);
+            codes = remote?.cardCodes || remote?.codes || (Array.isArray(remote) ? remote : remote?.data || null) || null;
+          } catch { /* codes may not be ready yet */ }
+          const order = await query(`SELECT user_id, business_id, giftcard_name FROM giftcard_buy_orders WHERE id = $1`, [b.id]);
+          await query(
+            `UPDATE giftcard_buy_orders SET status = 'completed', card_codes = COALESCE($2::jsonb, card_codes), settled_at = CURRENT_TIMESTAMP, provider_response = $3::jsonb, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+            [b.id, codes ? JSON.stringify(codes) : null, JSON.stringify(match)],
+          );
+          try {
+            await createNotification({
+              businessId: String(order.rows[0]?.business_id || ""),
+              userId: String(order.rows[0]?.user_id || ""),
+              type: "system", title: "Gift card delivered",
+              message: `Your ${order.rows[0]?.giftcard_name || "gift card"} purchase is complete — codes are ready.`,
+              actionUrl: "/giftcards", actionType: "view_transaction",
+              metadata: { reference: b.provider_reference }, isActionable: false, expiresInHours: 168,
+            });
+          } catch { /* best effort */ }
+        } else if (["FAILED", "REJECTED", "REFUNDED", "CANCELLED"].includes(status)) {
+          const o = await query(`SELECT * FROM giftcard_buy_orders WHERE id = $1`, [b.id]);
+          const order = o.rows[0];
+          if (order && order.status !== "failed") {
+            await creditWallet(order.wallet_id, Number(order.total_charged));
+            await insertTransaction({
+              userId: order.user_id, businessId: order.business_id, walletId: order.wallet_id,
+              reference: `${order.reference}-REFUND`, type: "credit", transactionType: "giftcard_buy_refund",
+              amount: Number(order.total_charged), currency: order.currency,
+              description: "Refund — gift card order failed (provider)",
+            });
+            await query(
+              `UPDATE giftcard_buy_orders SET status = 'failed', failure_reason = $2, refunded_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+              [b.id, String(match.rejectionReason || match.failure_reason || status).slice(0, 500)],
+            );
+          }
+        }
+      } catch { /* still unfulfilled — retry next sweep */ }
+    }
+  } catch (e: any) {
+    console.warn("[giftcards] prestmit sync failed:", e?.message);
   }
 }
 

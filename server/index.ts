@@ -48,6 +48,7 @@ let sentryInitialized = !!process.env.SENTRY_DSN;
   import adminPersonalRouter from "./routes/admin_personal";
   import adminPrestmitRouter from "./routes/admin_prestmit";
   import adminProvidersRouter from "./routes/admin_providers";
+  import adminGiftcardRoutingRouter from "./routes/admin_giftcard_routing";
   import adminVirtualcardsRouter from "./routes/admin_virtualcards";
   import personalProductsAdminRouter from "./features/personal/admin";
 import {
@@ -438,6 +439,27 @@ export async function createServer() {
         await processSogoGiftcardSync();
       } catch (error: any) {
         logger.error("Sogo giftcard sync cron error:", error?.message);
+      }
+      // Prestmit gift card reconciliation: the webhook alone cannot be trusted
+      // to settle every trade — poll live status for pending sells/buys and
+      // complete/refund them exactly like the webhook would.
+      try {
+        const { processPrestmitGiftcardSync } = await import("./features/personal/routes/giftcards");
+        await processPrestmitGiftcardSync();
+      } catch (error: any) {
+        logger.error("Prestmit giftcard sync cron error:", error?.message);
+      }
+      // Provider health probes (every 15 min ≈ every 3rd tick): feed the
+      // routing engine's failover decisions with fresh up/down state.
+      try {
+        if (!globalThis.__gcHealthProbeTick) globalThis.__gcHealthProbeTick = 0;
+        globalThis.__gcHealthProbeTick = (globalThis.__gcHealthProbeTick + 1) % 3;
+        if (globalThis.__gcHealthProbeTick === 1) {
+          const { probeAllProviders } = await import("./features/personal/giftcard-routing");
+          probeAllProviders().catch((e: any) => logger.warn("giftcard health probe failed:", e?.message));
+        }
+      } catch (error: any) {
+        logger.warn("giftcard health probe cron error:", error?.message);
       }
       // Sogo crypto deposit reconciliation: a missed webhook can no longer
       // strand a funded deposit in 'processing' — the poller ASKS the provider
@@ -1069,6 +1091,9 @@ export async function createServer() {
   // ops router (boosts, moderation, ledgers, boost pricing) coexists below
   // with distinct subpaths.
   mainRouter.use("/admin/personal/prestmit", adminPrestmitRouter);
+  // Gift card provider routing desk — per-direction (buy/sell) auto/manual
+  // switching, per-product provider pins, health probes, full product lists.
+  mainRouter.use("/admin/personal/giftcards", adminGiftcardRoutingRouter);
   // "Provider's Balance" treasury desk — provider wallets, history, low-
   // balance thresholds and the per-app "Coming soon" feature toggles.
   mainRouter.use("/admin/personal/providers", adminProvidersRouter);

@@ -9,6 +9,11 @@ import { upload } from "../../../middleware/upload";
 import { uploadMediaBuffer } from "../../../services/media-upload";
 import { sendPushToUsers } from "../../../services/push";
 import { getSocketServer } from "../../../lib/socket";
+import {
+  buildCallingCredentials,
+  resolveProviderForRoom,
+} from "../../../lib/calling/factory";
+import { liveStageForCallRoom } from "../../../lib/live-stage";
 
 /**
  * LIVE — TikTok-style one-tap live streaming (rides the proven call-room
@@ -1093,6 +1098,40 @@ router.post("/:id/join", authenticateToken, async (req: AuthenticatedRequest, re
     // before the backing-row fix) and hand the call id to the watch page so it
     // can mint media credentials via POST /calls/:id/join.
     const callId = await ensureLiveCallRow(s);
+    // MEDIA CREDENTIALS ON THE LIVE-JOIN RESPONSE ITSELF: the mobile watch
+    // screen treats `calling` from /live/:id/join as the authoritative media
+    // contract and only used the /calls/:id/join "heal" call as a fallback —
+    // when that heal call failed (timeout, 404 on a repaired room) the app
+    // silently dropped into the MediaSoup path on a LIVEKIT room, where no
+    // producer ever arrives and the viewer stares at a black/blank stage
+    // forever. Minting here (identical to POST /calls/:id/join) removes the
+    // second round-trip AND the failure mode: every joiner — host, approved
+    // stage guest or receive-only viewer — gets a complete, provider-correct
+    // credential object in one response. ADDITIVE field; older clients that
+    // ignore `calling` are unaffected.
+    let calling: Record<string, unknown> | undefined;
+    if (callId) {
+      try {
+        const provider = await resolveProviderForRoom("call", callId, s.provider || null);
+        const liveStage = await liveStageForCallRoom(callId, userId);
+        const userRes = await query(`SELECT name FROM users WHERE id = $1 LIMIT 1`, [userId]);
+        calling = (await buildCallingCredentials(provider, {
+          roomType: "call",
+          roomId: callId,
+          title: s.title || s.call_code || "",
+          identity: userId,
+          displayName: userRes.rows[0]?.name || "Viewer",
+          isHost: liveStage.isLiveSession ? liveStage.isHost || liveStage.isStage : s.host_id === userId,
+          canPublish: liveStage.isLiveSession ? liveStage.canPublish : undefined,
+          remainingSeconds: null,
+          maxParticipants: null,
+        })) as unknown as Record<string, unknown>;
+      } catch (credErr: any) {
+        // Never fail the join over credentials — the mobile/web clients keep
+        // their existing /calls/:id/join + /rtc/token heal paths.
+        console.error("[live] join credential mint failed:", credErr?.message);
+      }
+    }
     // FULL ROOM STATE on (re)join — ADDITIVE fields. A retry/reconnect re-joins
     // here and gets everything needed to render immediately: stream status,
     // live viewer count, and (host view) the gift pocket balance for the
@@ -1119,6 +1158,7 @@ router.post("/:id/join", authenticateToken, async (req: AuthenticatedRequest, re
       data: {
         watch_url: authedWatchUrl(s.call_code, req),
         call_id: callId,
+        ...(calling ? { calling } : {}),
         session: s,
         status: s.status,
         viewer_count: Number(s.current_viewers) || 0,

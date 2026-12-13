@@ -908,10 +908,20 @@ async function processStablecoinDeposit(payload: any): Promise<{ ok: boolean; ac
     return reject(`Below minimum deposit ($1)`);
   }
 
-  // 5) Server-side transaction cross-check (defence-in-depth against spoofed
-  //    payloads; signature verification remains the primary gate).
+  // 5) Server-side transaction cross-check — FAIL-CLOSED. A deposit that the
+  //    provider cannot confirm is NEVER credited. The previous fail-open
+  //    behaviour ("credit anyway on lookup unavailable") is the exact hole
+  //    that let forged/spoofed webhook events mint fake balances (the 50,000
+  //    USDT / 365,415 NGN probe-deposit incident of Nov–Dec 2026).
   const verification: any = { checked: false };
-  if (bitnob.isBitnobConfigured() && hash) {
+  if (!hash) {
+    await query(
+      `UPDATE stablecoin_deposits SET verification = $2::jsonb WHERE id = $1`,
+      [deposit.id, JSON.stringify(verification)],
+    );
+    return reject("Missing transaction hash — cannot verify with provider");
+  }
+  if (bitnob.isBitnobConfigured()) {
     try {
       const t = await bitnob.getTransaction(hash);
       const tx = t?.data || {};
@@ -931,7 +941,7 @@ async function processStablecoinDeposit(payload: any): Promise<{ ok: boolean; ac
         );
         return reject("Provider transaction check failed (amount/currency/address mismatch)");
       }
-      if (["failed", "reversed"].includes(txStatus)) {
+      if (!["success", "completed", "confirmed"].includes(txStatus)) {
         await query(
           `UPDATE stablecoin_deposits SET verification = $2::jsonb WHERE id = $1`,
           [deposit.id, JSON.stringify(verification)],
@@ -939,11 +949,25 @@ async function processStablecoinDeposit(payload: any): Promise<{ ok: boolean; ac
         return reject(`Provider reports transaction ${txStatus}`);
       }
     } catch (e: any) {
-      // Transaction not indexed YET (confirmations pending) — credit anyway;
-      // Bitnob only fires deposit.success after its own confirmation threshold.
+      // Lookup unavailable (403/404/network): FAIL-CLOSED. Bitnob only fires
+      // deposit.success after its own confirmation threshold, so a genuine
+      // deposit that races this window is re-delivered/retried by the
+      // provider; a forged one never becomes spendable money.
       verification.checked = false;
       verification.note = `lookup unavailable: ${String(e?.message || "").slice(0, 120)}`;
+      await query(
+        `UPDATE stablecoin_deposits SET verification = $2::jsonb WHERE id = $1`,
+        [deposit.id, JSON.stringify(verification)],
+      );
+      return reject("Provider transaction could not be verified (lookup unavailable) — held for review");
     }
+  } else {
+    // No provider credentials configured: cannot verify → do not credit.
+    await query(
+      `UPDATE stablecoin_deposits SET verification = $2::jsonb WHERE id = $1`,
+      [deposit.id, JSON.stringify(verification)],
+    );
+    return reject("Provider not configured — deposit held for manual review");
   }
 
   // 6) Idempotent credit (ledger reference is unique → double delivery can't

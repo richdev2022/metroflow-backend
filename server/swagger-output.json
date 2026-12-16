@@ -10326,6 +10326,63 @@
         }
       }
     },
+    "/api/auth/apple": {
+      "post": {
+        "summary": "Sign up or log in with Apple (identity token from Sign in with Apple — Guideline 4.8)",
+        "tags": [
+          "Auth"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "identityToken"
+                ],
+                "properties": {
+                  "identityToken": {
+                    "type": "string",
+                    "description": "Signed Apple identity token (RS256 JWT)"
+                  },
+                  "authorizationCode": {
+                    "type": "string",
+                    "description": "One-time authorization code (available for server-side token exchange)"
+                  },
+                  "user": {
+                    "type": "object",
+                    "description": "ONLY present on the first grant",
+                    "properties": {
+                      "identifier": {
+                        "type": "string"
+                      },
+                      "givenName": {
+                        "type": "string"
+                      },
+                      "familyName": {
+                        "type": "string"
+                      },
+                      "email": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "referralCode": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Apple authentication successful"
+          }
+        }
+      }
+    },
     "/api/auth/set-password": {
       "post": {
         "summary": "Create a password for SSO accounts (allows future email+password login)",
@@ -11359,6 +11416,254 @@
         "responses": {
           "200": {
             "description": "Chart data"
+          }
+        }
+      }
+    },
+    "/api/admin/kyc/records": {
+      "get": {
+        "summary": "Search, filter and paginate every KYC record (users + businesses)",
+        "tags": [
+          "Admin"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "query",
+            "name": "q",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Search name, email or record id"
+          },
+          {
+            "in": "query",
+            "name": "type",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "user",
+                "business"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "none",
+                "pending",
+                "pending_otp",
+                "pending_review",
+                "verified",
+                "rejected",
+                "failed"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "level",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "bvn",
+                "nin",
+                "email",
+                "phone",
+                "poa"
+              ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "level_status",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "date_from",
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "in": "query",
+            "name": "date_to",
+            "schema": {
+              "type": "string",
+              "format": "date"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "schema": {
+              "type": "integer",
+              "default": 1
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "maximum": 100
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated KYC records + counters"
+          }
+        }
+      }
+    },
+    "/api/admin/kyc/records/{type}/{id}": {
+      "get": {
+        "summary": "Full KYC detail for one user or business record",
+        "tags": [
+          "Admin"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "type",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "user",
+                "business"
+              ]
+            }
+          },
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Full record incl. unmasked ID numbers and the Prembly envelope"
+          }
+        }
+      }
+    },
+    "/api/admin/kyc/user/{id}/level/{level}/{action}": {
+      "post": {
+        "summary": "Approve, reject or reset ONE KYC level of a user (email, phone, BVN, NIN)",
+        "description": "approve — marks the level verified (BVN/NIN also flip the overall\n  kyc_status to verified and ensure the wallet exists).\nreject  — marks the level failed (BVN/NIN also flip kyc_status to\n  rejected); a reason is required.\nreset   — wipes the level back to its pre-submission state so the user\n  has to redo that step (BVN/NIN number + record + OTP are cleared and\n  the overall kyc_status is recomputed).\n",
+        "tags": [
+          "Admin"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "level",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "email",
+                "phone",
+                "bvn",
+                "nin"
+              ]
+            }
+          },
+          {
+            "in": "path",
+            "name": "action",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "approve",
+                "reject",
+                "reset"
+              ]
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "reason": {
+                    "type": "string",
+                    "description": "Required for reject"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated level summary"
+          }
+        }
+      }
+    },
+    "/api/admin/kyc/business/{id}/level/poa/reset": {
+      "post": {
+        "summary": "Reset a business's proof-of-address — the business must resubmit",
+        "tags": [
+          "Admin"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "POA cleared, business kyc_status back to pending"
           }
         }
       }

@@ -1196,66 +1196,319 @@ document.addEventListener("visibilitychange", function () {
 });
 
 /* ===================== kyc ===================== */
+/* KYC Management v2 — searchable / filterable / date-ranged / paginated list
+   of every user + business verification, with per-level approve · reject ·
+   reset controls (email, phone, BVN, NIN, proof of address). */
+var kycState = { page: 1, limit: 20, q: "", type: "", status: "", level: "", levelStatus: "", dateFrom: "", dateTo: "", stats: null, open: null };
+var KYC_LEVEL_META = {
+  bvn:   { label: "BVN",             states: ["pending", "pending_otp", "pending_review", "verified", "failed"] },
+  nin:   { label: "NIN",             states: ["pending", "pending_otp", "pending_review", "verified", "failed"] },
+  email: { label: "Email",           states: ["verified", "unverified"] },
+  phone: { label: "Phone number",    states: ["verified", "unverified"] },
+  poa:   { label: "Proof of address", states: ["pending", "pending_review", "verified", "rejected"] },
+};
+var KYC_OVERALL_STATUSES = ["none", "pending", "pending_otp", "pending_review", "verified", "rejected", "failed"];
+
+function kycChip(state, labelOverride) {
+  var s = String(state || "none");
+  var map = {
+    verified: ["#0e9f5f", "#e7f8f0"], failed: ["#d92d20", "#fdecec"], rejected: ["#d92d20", "#fdecec"],
+    pending_review: ["#b54708", "#fff3df"], pending_otp: ["#b54708", "#fff3df"],
+    pending: ["#667085", "#f2f4f7"], unverified: ["#667085", "#f2f4f7"], none: ["#667085", "#f2f4f7"],
+  };
+  var c = map[s] || map.none;
+  return '<span style="display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;color:' + c[0] + ';background:' + c[1] + ';white-space:nowrap">' + esc((labelOverride || s).replace(/_/g, " ")) + "</span>";
+}
+
+function kycLevelChip(k, level) {
+  if (level === "email") return kycChip(k.email_verified ? "verified" : "unverified");
+  if (level === "phone") return kycChip(k.phone_verified ? "verified" : "unverified");
+  if (level === "bvn") return kycChip(k.bvn_status || "pending");
+  if (level === "nin") return kycChip(k.nin_status || "pending");
+  if (level === "poa") return kycChip(k.poa_level || "pending");
+  return "";
+}
+
 function renderKyc() {
-  $("content").innerHTML = '<div id="kycBox"><div class="skel" style="height:240px"></div></div>';
-  api("/kyc").then(function (j) {
-    var rows = j.kyc_records || [];
-    if (!rows.length) { $("kycBox").innerHTML = emptyBox("No KYC records"); return; }
-    $("kycBox").innerHTML =
-      '<div class="card"><div class="card-head"><h3>All KYC records</h3><span class="muted">' + rows.length + "</span></div>" +
-      '<div class="table-wrap"><table class="data"><thead><tr>' +
-      "<th>Name</th><th>Email</th><th>Type</th><th>Status</th><th>Submitted</th><th style=\"width:170px\">Actions</th></tr></thead><tbody>" +
+  $("content").innerHTML =
+    '<div id="kycStats" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:14px">' +
+      '<div class="skel" style="height:74px"></div><div class="skel" style="height:74px"></div><div class="skel" style="height:74px"></div><div class="skel" style="height:74px"></div>' +
+    "</div>" +
+    '<div class="toolbar">' +
+      '<div class="search">🔍<input id="kycSearch" placeholder="Search name, email or record id…" value="' + esc(kycState.q) + '" /></div>' +
+      '<select id="kycType" class="chip" style="border-radius:10px;padding:8px 12px">' +
+        '<option value="">All records</option><option value="user"' + (kycState.type === "user" ? " selected" : "") + ">Users</option>" +
+        '<option value="business"' + (kycState.type === "business" ? " selected" : "") + ">Businesses</option>" +
+      "</select>" +
+      '<select id="kycStatus" class="chip" style="border-radius:10px;padding:8px 12px">' +
+        '<option value="">All statuses</option>' +
+        KYC_OVERALL_STATUSES.map(function (s) { return '<option value="' + s + '"' + (kycState.status === s ? " selected" : "") + ">" + s.replace(/_/g, " ").toUpperCase() + "</option>"; }).join("") +
+      "</select>" +
+      '<select id="kycLevel" class="chip" style="border-radius:10px;padding:8px 12px">' +
+        '<option value="">All levels</option>' +
+        Object.keys(KYC_LEVEL_META).map(function (lv) { return '<option value="' + lv + '"' + (kycState.level === lv ? " selected" : "") + ">" + KYC_LEVEL_META[lv].label + "</option>"; }).join("") +
+      "</select>" +
+      '<select id="kycLevelStatus" class="chip" style="border-radius:10px;padding:8px 12px"' + (kycState.level ? "" : " disabled") + ">" +
+        '<option value="">Any level state</option>' +
+        (kycState.level ? KYC_LEVEL_META[kycState.level].states.map(function (s) { return '<option value="' + s + '"' + (kycState.levelStatus === s ? " selected" : "") + ">" + s.replace(/_/g, " ").toUpperCase() + "</option>"; }).join("") : "") +
+      "</select>" +
+      '<input type="date" id="kycFrom" class="chip" style="border-radius:10px;padding:8px 12px;color:var(--ink-2)" value="' + esc(kycState.dateFrom) + '" title="From date" />' +
+      '<input type="date" id="kycTo" class="chip" style="border-radius:10px;padding:8px 12px;color:var(--ink-2)" value="' + esc(kycState.dateTo) + '" title="To date" />' +
+      '<span style="flex:1"></span>' +
+      '<button class="btn btn-ghost btn-sm" id="kycExport" title="Download the current view as CSV">⬇ Export CSV</button>' +
+      '<button class="btn btn-ghost btn-sm" id="kycRefresh">↻ Refresh</button>' +
+    "</div>" +
+    '<div id="kycTable"><div class="skel" style="height:260px"></div></div>';
+
+  $("kycSearch").addEventListener("input", debounce(function () { kycState.q = $("kycSearch").value.trim(); kycState.page = 1; loadKyc(); }, 400));
+  $("kycType").addEventListener("change", function () { kycState.type = $("kycType").value; kycState.page = 1; loadKyc(); });
+  $("kycStatus").addEventListener("change", function () { kycState.status = $("kycStatus").value; kycState.page = 1; loadKyc(); });
+  $("kycLevel").addEventListener("change", function () {
+    kycState.level = $("kycLevel").value;
+    kycState.levelStatus = "";
+    /* Re-render so the level-state select rebuilds with the right options. */
+    renderKyc();
+    return;
+  });
+  var lvlSel = $("kycLevelStatus");
+  if (lvlSel) lvlSel.addEventListener("change", function () { kycState.levelStatus = lvlSel.value; kycState.page = 1; loadKyc(); });
+  $("kycFrom").addEventListener("change", function () { kycState.dateFrom = $("kycFrom").value; kycState.page = 1; loadKyc(); });
+  $("kycTo").addEventListener("change", function () { kycState.dateTo = $("kycTo").value; kycState.page = 1; loadKyc(); });
+  $("kycRefresh").addEventListener("click", function () { loadKyc(); });
+  $("kycExport").addEventListener("click", function () {
+    var btn = this;
+    btn.disabled = true;
+    fetch("/api/admin/kyc/records/export?" + kycQueryString(), {
+      headers: { "Authorization": "Bearer " + (localStorage.getItem(TOKEN_KEY) || "") },
+    })
+      .then(function (r) { if (!r.ok) throw new Error("Export failed (" + r.status + ")"); return r.blob(); })
+      .then(function (blob) {
+        var a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = "kyc-records-" + new Date().toISOString().slice(0, 10) + ".csv";
+        document.body.appendChild(a); a.click(); a.remove();
+        toast("Export downloaded", "ok");
+      })
+      .catch(function (e) { toast(e.message, "err"); })
+      .then(function () { btn.disabled = false; });
+  });
+
+  /* Reopen the drawer that was open before a reload, if any. */
+  if (kycState.open) openKycDetail(kycState.open.type, kycState.open.id, true);
+  loadKyc();
+}
+
+function kycQueryString() {
+  var p = "page=" + kycState.page + "&limit=" + kycState.limit;
+  if (kycState.q) p += "&q=" + encodeURIComponent(kycState.q);
+  if (kycState.type) p += "&type=" + encodeURIComponent(kycState.type);
+  if (kycState.status) p += "&status=" + encodeURIComponent(kycState.status);
+  if (kycState.level) {
+    p += "&level=" + encodeURIComponent(kycState.level);
+    if (kycState.levelStatus) p += "&level_status=" + encodeURIComponent(kycState.levelStatus);
+  }
+  if (kycState.dateFrom) p += "&date_from=" + encodeURIComponent(kycState.dateFrom);
+  if (kycState.dateTo) p += "&date_to=" + encodeURIComponent(kycState.dateTo);
+  return p;
+}
+
+function loadKyc() {
+  var box = $("kycTable");
+  if (!box) return;
+  box.innerHTML = '<div class="skel" style="height:260px"></div>';
+  api("/kyc/records?" + kycQueryString()).then(function (j) {
+    var rows = j.records || [];
+    var st = j.stats || {};
+    var p = j.pagination || {};
+    var statsBox = $("kycStats");
+    if (statsBox) {
+      statsBox.innerHTML =
+        statCard("Total records", num(st.total)) +
+        statCard("Pending review", num(st.pending)) +
+        statCard("Verified", num(st.verified)) +
+        statCard("Rejected / failed", num(st.rejected));
+    }
+    if (!rows.length) { box.innerHTML = emptyBox("No KYC records match the current filters"); return; }
+    box.innerHTML =
+      '<div class="card"><div class="table-wrap"><table class="data"><thead><tr>' +
+      "<th>Name</th><th>Type</th><th>Overall</th><th>Levels</th><th>Submitted</th></tr></thead><tbody>" +
       rows.map(function (k) {
         var isBiz = k.type === "business";
-        var act = "";
-        if (isBiz && k.kyc_status === "pending") {
-          act = '<button class="btn btn-ok btn-sm" data-act="approve" data-id="' + esc(k.id) + '">Approve</button> ' +
-                '<button class="btn btn-danger btn-sm" data-act="reject" data-id="' + esc(k.id) + '">Reject</button>';
-        }
-        return "<tr>" +
-          "<td>" + esc(k.name || "—") + "</td>" +
-          "<td>" + esc(k.email || "—") + "</td>" +
-          '<td><span class="badge ' + (isBiz ? "b-under_review" : "b-neutral") + '" style="background:#f2f4f7;color:var(--ink-2)">' + (isBiz ? "Business" : "User") + "</span></td>" +
-          "<td>" + Badge(k.kyc_status) + "</td>" +
+        var levels = isBiz
+          ? kycLevelChip(k, "poa")
+          : kycLevelChip(k, "email") + " " + kycLevelChip(k, "phone") + " " + kycLevelChip(k, "bvn") + " " + kycLevelChip(k, "nin");
+        return '<tr data-id="' + esc(k.id) + '" data-type="' + esc(k.type) + '" style="cursor:pointer">' +
+          "<td><b>" + esc(k.name || "—") + '</b><div class="cell-sub">' + esc(k.email || "") + "</div></td>" +
+          "<td>" + kycChip(isBiz ? "pending_review" : "none", isBiz ? "Business" : "User") + "</td>" +
+          "<td>" + Badge(k.kyc_status) + (k.rejection_reason ? '<div class="cell-sub" title="' + esc(k.rejection_reason) + '">' + esc(String(k.rejection_reason).slice(0, 42)) + "</div>" : "") + "</td>" +
+          "<td>" + levels + "</td>" +
           '<td class="cell-sub">' + dt(k.created_at) + "</td>" +
-          "<td>" + (act || '<span class="cell-sub">' + esc(k.kyc_rejection_reason || "—") + "</span>") + "</td>" +
           "</tr>";
       }).join("") +
-      "</tbody></table></div></div>";
-    $("kycBox").addEventListener("click", function (e) {
-      var b = e.target.closest("button[data-act]");
-      if (!b) return;
-      var id = b.getAttribute("data-id"), act = b.getAttribute("data-act");
-      if (act === "approve") {
-        confirmModal({
-          title: "Approve business KYC?",
-          sub: "The business will be marked verified and emailed immediately.",
-          okText: "Approve",
-          onOk: function () {
-            closeModal();
-            api("/kyc/business/" + id + "/approve", { method: "POST" })
-              .then(function () { toast("Business approved", "ok"); renderKyc(); })
-              .catch(function (err) { toast(err.message, "err"); });
-          },
-        });
-      } else {
-        openModal(
-          '<h3>Reject business KYC</h3><div class="m-sub">A rejection reason is required and is emailed to the business.</div>' +
-          '<div class="field"><label>Reason</label><textarea id="mNote" placeholder="e.g. Proof of address is unreadable"></textarea></div>' +
-          '<div class="m-actions"><button class="btn btn-ghost" id="mCancel">Cancel</button><button class="btn btn-danger" id="mOk">Reject</button></div>'
-        );
-        $("mCancel").onclick = closeModal;
-        $("mOk").onclick = function () {
-          var reason = $("mNote").value.trim();
-          if (!reason) { toast("Reason is required", "err"); return; }
-          closeModal();
-          api("/kyc/business/" + id + "/reject", { method: "POST", body: { reason: reason } })
-            .then(function () { toast("Business rejected", "ok"); renderKyc(); })
-            .catch(function (err) { toast(err.message, "err"); });
-        };
-      }
+      "</tbody></table></div>" +
+      '<div style="display:flex;align-items:center;gap:10px;justify-content:flex-end;padding:10px 14px">' +
+        '<select id="kycLimit" class="chip" style="border-radius:10px;padding:6px 10px">' +
+          [15, 20, 50, 100].map(function (n) { return '<option value="' + n + '"' + (kycState.limit === n ? " selected" : "") + ">" + n + " / page</option>"; }).join("") +
+        "</select>" +
+      "</div>" +
+      pagerHtml(p.page || 1, p.totalPages || 1, p.total || rows.length) +
+      "</div>";
+    $("pgPrev").onclick = function () { kycState.page--; loadKyc(); };
+    $("pgNext").onclick = function () { kycState.page++; loadKyc(); };
+    $("kycLimit").onchange = function () { kycState.limit = parseInt($("kycLimit").value, 10) || 20; kycState.page = 1; loadKyc(); };
+    var tbody = box.querySelector("tbody");
+    tbody.addEventListener("click", function (e) {
+      var tr = e.target.closest("tr[data-id]");
+      if (!tr) return;
+      openKycDetail(tr.getAttribute("data-type"), tr.getAttribute("data-id"));
     });
-  }).catch(function (e) { $("kycBox").innerHTML = emptyBox(e.message); });
+  }).catch(function (e) { box.innerHTML = emptyBox(e.message); });
+}
+
+/* ---- detail drawer + per-level actions ---- */
+function kycLevelActionsHtml(level, state, opts) {
+  var verified = state === "verified";
+  var untouched = opts.untouched;
+  var btns = "";
+  if (!verified) btns += '<button class="btn btn-ok btn-sm" data-kact="approve" data-level="' + level + '">Approve</button> ';
+  if (level === "bvn" || level === "nin" || level === "email" || level === "phone") {
+    btns += '<button class="btn btn-danger btn-sm" data-kact="reject" data-level="' + level + '">Reject</button> ';
+  }
+  if (!untouched) btns += '<button class="btn btn-ghost btn-sm" data-kact="reset" data-level="' + level + '">Reset</button>';
+  return btns || '<span class="cell-sub">—</span>';
+}
+
+function openKycDetail(type, id, keepOpen) {
+  kycState.open = { type: type, id: id };
+  openDrawer("KYC record", '<div class="skel" style="height:220px"></div>');
+  api("/kyc/records/" + type + "/" + id).then(function (j) {
+    var k = j.record || {};
+    var isBiz = type === "business";
+    var html = "";
+
+    html += '<div class="card" style="margin-bottom:12px"><div class="kv">' +
+      '<div class="k">Record</div><div class="v"><b>' + esc(k.name || "—") + "</b> " + kycChip(isBiz ? "pending_review" : "none", isBiz ? "Business" : "User") + "</div>" +
+      '<div class="k">Email</div><div class="v">' + esc(k.email || "—") + "</div>" +
+      (k.phone_number ? '<div class="k">Phone</div><div class="v">' + esc(k.phone_number) + "</div>" : "") +
+      '<div class="k">Overall KYC</div><div class="v">' + Badge(k.kyc_status) + "</div>" +
+      (k.rejection_reason ? '<div class="k">Rejection reason</div><div class="v">' + esc(k.rejection_reason) + "</div>" : "") +
+      '<div class="k">Record ID</div><div class="v mono" style="font-size:11px">' + esc(k.id) + "</div>" +
+      '<div class="k">Created</div><div class="v">' + dt(k.created_at) + "</div>" +
+      "</div></div>";
+
+    if (!isBiz) {
+      /* per-level controls for users */
+      var bvnTouched = (k.bvn_status || "pending") !== "pending" || !!k.bvn;
+      var ninTouched = (k.nin_status || "pending") !== "pending" || !!k.nin;
+      html += '<div class="card" style="margin-bottom:12px"><div class="card-head"><h3>Verification levels</h3></div>';
+      html += '<div class="kv" style="row-gap:14px">';
+      html += '<div class="k">Email</div><div class="v" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' + kycChip(k.email_verified ? "verified" : "unverified") + kycLevelActionsHtml("email", k.email_verified ? "verified" : "unverified", { untouched: !k.email_verified && !k.rejection_reason }) + "</div>";
+      html += '<div class="k">Phone</div><div class="v" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' + kycChip(k.phone_verified ? "verified" : "unverified") + '<span class="cell-sub">' + esc(k.phone_number || "no number on file") + "</span>" + kycLevelActionsHtml("phone", k.phone_verified ? "verified" : "unverified", { untouched: !k.phone_verified }) + "</div>";
+      html += '<div class="k">BVN</div><div class="v" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' + kycChip(k.bvn_status || "pending") + '<span class="mono cell-sub">' + esc(k.bvn || "not submitted") + "</span>" + kycLevelActionsHtml("bvn", k.bvn_status || "pending", { untouched: !bvnTouched }) + "</div>";
+      html += '<div class="k">NIN</div><div class="v" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' + kycChip(k.nin_status || "pending") + '<span class="mono cell-sub">' + esc(k.nin || "not submitted") + "</span>" + kycLevelActionsHtml("nin", k.nin_status || "pending", { untouched: !ninTouched }) + "</div>";
+      html += "</div>";
+      html += '<div class="cell-sub" style="margin-top:10px">Approve marks the level verified (BVN/NIN also verify the whole account). Reset wipes the level so the user has to redo it.</div></div>';
+
+      /* identity record summary (Prembly envelope) */
+      if (k.kyc_data) {
+        var env = k.kyc_data;
+        if (typeof env === "string") { try { env = JSON.parse(env); } catch (e) { env = {}; } }
+        var d = (env && (env.data || env.nin_data || env.bvn_data || env)) || {};
+        html += '<div class="card"><div class="card-head"><h3>Identity record</h3></div><div class="kv">' +
+          (d.firstName || d.firstname ? '<div class="k">First name</div><div class="v">' + esc(d.firstName || d.firstname) + "</div>" : "") +
+          (d.lastName || d.surname || d.lastname ? '<div class="k">Last name</div><div class="v">' + esc(d.lastName || d.surname || d.lastname) + "</div>" : "") +
+          (d.dateOfBirth || d.birthdate ? '<div class="k">Date of birth</div><div class="v">' + esc(d.dateOfBirth || d.birthdate) + "</div>" : "") +
+          (d.phoneNumber1 || d.phoneNumber || d.telephoneno ? '<div class="k">Record phone</div><div class="v">' + esc(d.phoneNumber1 || d.phoneNumber || d.telephoneno) + "</div>" : "") +
+          (d.residentialAddress || d.residence_address ? '<div class="k">Record address</div><div class="v">' + esc(d.residentialAddress || d.residence_address) + "</div>" : "") +
+          '<div class="k">Envelope</div><div class="v mono" style="font-size:10.5px;max-height:130px;overflow:auto">' + esc(JSON.stringify(env).slice(0, 1200)) + "</div>" +
+          "</div></div>";
+      }
+    } else {
+      /* business — proof of address IS the business KYC submission */
+      html += '<div class="card" style="margin-bottom:12px"><div class="kv">' +
+        (k.cac_number ? '<div class="k">CAC number</div><div class="v">' + esc(k.cac_number) + "</div>" : "") +
+        (k.address_country || k.address_street ? '<div class="k">Address</div><div class="v">' + esc([k.address_house_number, k.address_street, k.address_city, k.address_state, k.address_country].filter(Boolean).join(", ")) + "</div>" : "") +
+        '<div class="k">Proof of address</div><div class="v" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' + kycChip(k.kyc_status || "pending") + (k.proof_of_address_url ? '<a class="btn btn-ghost btn-sm" href="' + esc(k.proof_of_address_url) + '" target="_blank" rel="noopener">View document</a>' : '<span class="cell-sub">not submitted</span>') + "</div>" +
+        "</div>";
+      var poaIsImage = k.proof_of_address_url && String(k.proof_of_address_url).indexOf("data:image/") === 0;
+      if (poaIsImage) {
+        html += '<div style="margin-top:10px"><img src="' + esc(k.proof_of_address_url) + '" alt="Proof of address" style="max-width:100%;max-height:320px;border:1px solid var(--line);border-radius:8px" /></div>';
+      }
+      html += '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">';
+      if ((k.kyc_status || "pending") !== "verified") html += '<button class="btn btn-ok btn-sm" data-kact="approve" data-level="poa">Approve KYC</button>';
+      if ((k.kyc_status || "pending") !== "rejected") html += '<button class="btn btn-danger btn-sm" data-kact="reject" data-level="poa">Reject KYC</button>';
+      if (k.proof_of_address_url) html += '<button class="btn btn-ghost btn-sm" data-kact="reset" data-level="poa">Reset proof of address</button>';
+      html += "</div></div>";
+    }
+
+    $("drawerBody").innerHTML = html;
+    wireKycActions();
+  }).catch(function (e) {
+    $("drawerBody").innerHTML = emptyBox(e.message);
+  });
+}
+
+function wireKycActions() {
+  var body = $("drawerBody");
+  body.onclick = function (e) {
+    var b = e.target.closest("button[data-kact]");
+    if (!b) return;
+    var act = b.getAttribute("data-kact");
+    var level = b.getAttribute("data-level");
+    var open = kycState.open || {};
+    var type = open.type, id = open.id;
+    var isBiz = type === "business";
+    var levelLabel = isBiz ? "proof of address" : (KYC_LEVEL_META[level] ? KYC_LEVEL_META[level].label.toLowerCase() : level);
+
+    var refresh = function (msg) {
+      if (msg) toast(msg, "ok");
+      loadKyc();
+      openKycDetail(type, id, true);
+    };
+
+    if (act === "approve") {
+      confirmModal({
+        title: "Approve " + levelLabel + "?",
+        sub: isBiz
+          ? "The business KYC will be marked verified and the business is emailed immediately."
+          : "This verification level will be marked verified" + (level === "bvn" || level === "nin" ? " and the whole account becomes KYC-verified." : "."),
+        okText: "Approve",
+        onOk: function () {
+          closeModal();
+          var url = isBiz ? "/kyc/business/" + id + "/approve" : "/kyc/user/" + id + "/level/" + level + "/approve";
+          api(url, { method: "POST" }).then(function (j) { refresh(j.message || "Approved"); }).catch(function (err) { toast(err.message, "err"); });
+        },
+      });
+    } else if (act === "reject") {
+      openModal(
+        '<h3>Reject ' + esc(levelLabel) + '</h3><div class="m-sub">A reason is required' + (isBiz || level === "bvn" || level === "nin" ? " and is emailed to the customer." : ".") + '</div>' +
+        '<div class="field"><label>Reason</label><textarea id="mNote" placeholder="e.g. Document is unreadable / details do not match"></textarea></div>' +
+        '<div class="m-actions"><button class="btn btn-ghost" id="mCancel">Cancel</button><button class="btn btn-danger" id="mOk">Reject</button></div>'
+      );
+      $("mCancel").onclick = closeModal;
+      $("mOk").onclick = function () {
+        var reason = $("mNote").value.trim();
+        if (!reason) { toast("Reason is required", "err"); return; }
+        closeModal();
+        var url = isBiz ? "/kyc/business/" + id + "/reject" : "/kyc/user/" + id + "/level/" + level + "/reject";
+        api(url, { method: "POST", body: { reason: reason } }).then(function () { refresh(levelLabel + " rejected"); }).catch(function (err) { toast(err.message, "err"); });
+      };
+    } else {
+      confirmModal({
+        title: "Reset " + levelLabel + "?",
+        danger: true,
+        sub: isBiz
+          ? "The submitted proof of address and address details are cleared and the business must resubmit."
+          : "Everything the user submitted for this level is wiped (number, record, OTP). The user must redo this verification step from scratch.",
+        okText: "Reset",
+        onOk: function () {
+          closeModal();
+          var url = isBiz ? "/kyc/business/" + id + "/level/poa/reset" : "/kyc/user/" + id + "/level/" + level + "/reset";
+          api(url, { method: "POST" }).then(function (j) { refresh(j.message || "Reset"); }).catch(function (err) { toast(err.message, "err"); });
+        },
+      });
+    }
+  };
 }
 
 /* ===================== notifications feed ===================== */

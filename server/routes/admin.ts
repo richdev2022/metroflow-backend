@@ -8,6 +8,7 @@ import { authenticateAdmin, requirePermission, AuthenticatedAdminRequest } from 
 import { query, pool } from "../db";
 import { generateOTP, getOTPExpiry, hashPassword, hashOtp, otpMatches, validatePasswordPolicy } from "../services/auth";
 import { sendEmail, generateAdminInviteEmailHtml, generateMaintenanceModeEmailHtml, generateBroadcastEmailHtml, sendDisputeAdminAlert, emailLogoHeader, getEmailConfigWithMeta, saveEmailConfig, EMAIL_CONFIG_KEYS } from "../services/email";
+import { createWallet } from "../services/wallet";
 import {
   getDisputeAdminEmails,
   setDisputeAdminEmails,
@@ -1317,6 +1318,533 @@ protectedRouter.post("/kyc/business/:id/reject", requirePermission('manage_busin
     } catch (error) {
         console.error("Reject KYC Error:", error);
         res.status(500).json({ success: false, error: "Failed to reject KYC" });
+    }
+});
+
+// ============================================================================
+// KYC MANAGEMENT v2 — searchable / filterable / date-ranged / paginated record
+// list (users + businesses in one timeline) with per-level controls:
+//   users     → email · phone · BVN · NIN        (approve / reject / reset)
+//   businesses→ proof-of-address                 (approve / reject / reset)
+// RESET always returns the level to its pre-submission state so the user has
+// to redo that step (BVN/NIN numbers and their Prembly record are wiped,
+// OTP state cleared, and the overall kyc_status is recomputed).
+// ============================================================================
+
+/** Whitelist of per-level states accepted by the ?level&level_status filter. */
+const KYC_LEVEL_FILTER_STATES: Record<string, string[]> = {
+    bvn: ["pending", "pending_otp", "pending_review", "verified", "failed"],
+    nin: ["pending", "pending_otp", "pending_review", "verified", "failed"],
+    email: ["verified", "unverified"],
+    phone: ["verified", "unverified"],
+    poa: ["pending", "pending_review", "verified", "rejected"],
+};
+
+/** Unified KYC record source — users and businesses with aligned columns. */
+const KYC_RECORDS_SOURCE = `
+  FROM (
+    SELECT u.id::text AS id, 'user'::text AS type, u.name, u.email,
+           COALESCE(u.kyc_status, 'none') AS kyc_status,
+           u.rejection_reason,
+           u.email_verified, u.phone_verified, u.phone_number,
+           COALESCE(u.bvn_status, 'pending') AS bvn_status,
+           COALESCE(u.nin_status, 'pending') AS nin_status,
+           u.bvn, u.nin, u.kyc_data, u.verified_at,
+           CASE WHEN u.email_verified THEN 'verified' ELSE 'unverified' END AS email_level,
+           CASE WHEN u.phone_verified THEN 'verified' ELSE 'unverified' END AS phone_level,
+           NULL::varchar AS poa_level,
+           NULL::text AS proof_of_address_url, NULL::text AS cac_number,
+           NULL::text AS address_country, NULL::text AS address_state,
+           NULL::text AS address_city, NULL::text AS address_street, NULL::text AS address_house_number,
+           u.created_at
+    FROM users u
+    UNION ALL
+    SELECT b.id::text, 'business'::text, b.name, b.email,
+           COALESCE(b.kyc_status, 'pending'),
+           b.kyc_rejection_reason,
+           NULL::boolean, NULL::boolean, b.phone_number,
+           NULL::varchar, NULL::varchar,
+           NULL::varchar, NULL::varchar, NULL::jsonb, NULL::timestamp,
+           NULL::varchar, NULL::varchar,
+           COALESCE(b.kyc_status, 'pending') AS poa_level,
+           b.proof_of_address_url, b.cac_number,
+           b.address_country, b.address_state,
+           b.address_city, b.address_street, b.address_house_number,
+           b.created_at
+    FROM businesses b
+  ) k
+`;
+
+/**
+ * Build the shared WHERE clause for the KYC record list / export / stats.
+ * Supported filters: q (name/email/id search), type, overall status,
+ * level + level_state, date_from / date_to (inclusive, YYYY-MM-DD).
+ */
+function buildKycRecordFilters(q: any, opts?: { includeStatus?: boolean }) {
+    const params: any[] = [];
+    const push = (v: unknown) => { params.push(v); return `$${params.length}`; };
+    const clauses: string[] = [];
+
+    const type = String(q?.type || "").toLowerCase();
+    if (type === "user" || type === "business") clauses.push(`k.type = ${push(type)}`);
+
+    const search = String(q?.q || q?.search || "").trim();
+    if (search) {
+        const p = push(`%${search}%`);
+        clauses.push(`(k.name ILIKE ${p} OR k.email ILIKE ${p} OR k.id ILIKE ${p})`);
+    }
+
+    const status = String(q?.status || "").toLowerCase();
+    if (opts?.includeStatus !== false && ["none", "pending", "pending_otp", "pending_review", "verified", "rejected", "failed"].includes(status)) {
+        clauses.push(`k.kyc_status = ${push(status)}`);
+    }
+
+    const level = String(q?.level || "").toLowerCase();
+    if (level && KYC_LEVEL_FILTER_STATES[level]) {
+        // A level only exists on one record kind — constrain the type so a
+        // "BVN pending" filter never drags businesses into the result.
+        if (level === "poa") clauses.push(`k.type = 'business'`);
+        else clauses.push(`k.type = 'user'`);
+
+        const state = String(q?.level_status || "").toLowerCase();
+        if (state && KYC_LEVEL_FILTER_STATES[level].includes(state)) {
+            if (level === "email") clauses.push(`k.email_verified = ${state === "verified"}`);
+            else if (level === "phone") clauses.push(`k.phone_verified = ${state === "verified"}`);
+            else if (level === "poa") clauses.push(`k.kyc_status = ${push(state)}`);
+            else clauses.push(`k.${level}_status = ${push(state)}`);
+        }
+    }
+
+    const dateRe = /^\d{4}-\d{2}-\d{2}$/;
+    const dateFrom = String(q?.date_from || "").trim();
+    if (dateRe.test(dateFrom)) clauses.push(`k.created_at >= ${push(dateFrom)}::date`);
+    const dateTo = String(q?.date_to || "").trim();
+    if (dateRe.test(dateTo)) clauses.push(`k.created_at < (${push(dateTo)}::date + INTERVAL '1 day')`);
+
+    return { where: clauses.length ? `WHERE ${clauses.join(" AND ")}` : "", params };
+}
+
+/** SELECT list for the record table (numbers masked, address flattened). */
+const KYC_RECORD_LIST_SELECT = `
+  SELECT k.id, k.type, k.name, k.email, k.kyc_status, k.rejection_reason,
+         k.email_verified, k.phone_verified, k.phone_number,
+         k.bvn_status, k.nin_status,
+         CASE WHEN k.bvn IS NULL THEN NULL ELSE concat(left(k.bvn, 3), '****', right(k.bvn, 3)) END AS bvn_masked,
+         CASE WHEN k.nin IS NULL THEN NULL ELSE concat(left(k.nin, 3), '****', right(k.nin, 3)) END AS nin_masked,
+         k.poa_level, k.proof_of_address_url, k.cac_number,
+         concat_ws(', ', NULLIF(k.address_house_number, ''), NULLIF(k.address_street, ''),
+                   NULLIF(k.address_city, ''), NULLIF(k.address_state, ''), NULLIF(k.address_country, '')) AS address,
+         (k.kyc_data IS NOT NULL) AS has_id_data,
+         k.created_at
+`;
+
+protectedRouter.get("/kyc/records/export", requirePermission('manage_businesses'), async (req: AuthenticatedAdminRequest, res) => {
+    try {
+        const { where, params } = buildKycRecordFilters(req.query);
+        const rowsRes = await query(
+            `${KYC_RECORD_LIST_SELECT} ${KYC_RECORDS_SOURCE} ${where} ORDER BY k.created_at DESC LIMIT 5000`,
+            params,
+        );
+        const csvRows = rowsRes.rows.map((r: any) => ({
+            Type: r.type,
+            Name: r.name,
+            Email: r.email,
+            "KYC status": r.kyc_status,
+            "Email verified": r.type === "user" ? (r.email_verified ? "yes" : "no") : "",
+            "Phone verified": r.type === "user" ? (r.phone_verified ? "yes" : "no") : "",
+            "Phone number": r.phone_number || "",
+            "BVN status": r.bvn_status || "",
+            BVN: r.bvn_masked || "",
+            "NIN status": r.nin_status || "",
+            NIN: r.nin_masked || "",
+            "Proof of address status": r.poa_level || "",
+            "CAC number": r.cac_number || "",
+            Address: r.address || "",
+            "Rejection reason": r.rejection_reason || "",
+            "Created at": r.created_at,
+            "Record ID": r.id,
+        }));
+        // toCsv returns "" for empty input — keep the header row at minimum.
+        const body = csvRows.length
+            ? toCsv(csvRows)
+            : "Type,Name,Email,KYC status,Email verified,Phone verified,Phone number,BVN status,BVN,NIN status,NIN,Proof of address status,CAC number,Address,Rejection reason,Created at,Record ID";
+        const stamp = new Date().toISOString().slice(0, 10);
+        res.setHeader("Content-Type", "text/csv; charset=utf-8");
+        res.setHeader("Content-Disposition", `attachment; filename="kyc-records-${stamp}.csv"`);
+        res.status(200).send(body);
+    } catch (error: any) {
+        console.error("Admin KYC export error:", error);
+        res.status(500).json({ success: false, error: "Failed to export KYC records" });
+    }
+});
+
+/**
+ * @swagger
+ * /admin/kyc/records:
+ *   get:
+ *     summary: Search, filter and paginate every KYC record (users + businesses)
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - { in: query, name: q,           schema: { type: string }, description: "Search name, email or record id" }
+ *       - { in: query, name: type,        schema: { type: string, enum: [user, business] } }
+ *       - { in: query, name: status,      schema: { type: string, enum: [none, pending, pending_otp, pending_review, verified, rejected, failed] } }
+ *       - { in: query, name: level,       schema: { type: string, enum: [bvn, nin, email, phone, poa] } }
+ *       - { in: query, name: level_status, schema: { type: string } }
+ *       - { in: query, name: date_from,   schema: { type: string, format: date } }
+ *       - { in: query, name: date_to,     schema: { type: string, format: date } }
+ *       - { in: query, name: page,        schema: { type: integer, default: 1 } }
+ *       - { in: query, name: limit,       schema: { type: integer, default: 20, maximum: 100 } }
+ *     responses:
+ *       200:
+ *         description: Paginated KYC records + counters
+ */
+protectedRouter.get("/kyc/records", requirePermission('manage_businesses'), async (req: AuthenticatedAdminRequest, res) => {
+    try {
+        const listFilters = buildKycRecordFilters(req.query);
+        const statFilters = buildKycRecordFilters(req.query, { includeStatus: false });
+
+        const pageRaw = parseInt(String(req.query.page || "1"), 10);
+        const page = Number.isFinite(pageRaw) && pageRaw > 0 ? pageRaw : 1;
+        const limitRaw = parseInt(String(req.query.limit || "20"), 10);
+        const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(limitRaw, 1), 100) : 20;
+        const offset = (page - 1) * limit;
+
+        const [rowsRes, countRes] = await Promise.all([
+            query(
+                `${KYC_RECORD_LIST_SELECT} ${KYC_RECORDS_SOURCE} ${listFilters.where} ORDER BY k.created_at DESC LIMIT ${limit} OFFSET ${offset}`,
+                listFilters.params,
+            ),
+            query(
+                `SELECT COUNT(*)::int AS total,
+                        COUNT(*) FILTER (WHERE k.kyc_status IN ('pending', 'pending_otp', 'pending_review'))::int AS pending,
+                        COUNT(*) FILTER (WHERE k.kyc_status = 'verified')::int AS verified,
+                        COUNT(*) FILTER (WHERE k.kyc_status IN ('rejected', 'failed'))::int AS rejected
+                 ${KYC_RECORDS_SOURCE} ${statFilters.where}`,
+                statFilters.params,
+            ),
+        ]);
+
+        const total = countRes.rows[0]?.total || 0;
+        res.json({
+            success: true,
+            records: rowsRes.rows,
+            pagination: { page, limit, total, totalPages: Math.max(Math.ceil(total / limit), 1) },
+            stats: {
+                total,
+                pending: countRes.rows[0]?.pending || 0,
+                verified: countRes.rows[0]?.verified || 0,
+                rejected: countRes.rows[0]?.rejected || 0,
+            },
+        });
+    } catch (error: any) {
+        console.error("Admin KYC records error:", error);
+        res.status(500).json({ success: false, error: "Failed to fetch KYC records" });
+    }
+});
+
+/**
+ * @swagger
+ * /admin/kyc/records/{type}/{id}:
+ *   get:
+ *     summary: Full KYC detail for one user or business record
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - { in: path, name: type, required: true, schema: { type: string, enum: [user, business] } }
+ *       - { in: path, name: id,   required: true, schema: { type: string } }
+ *     responses:
+ *       200:
+ *         description: Full record incl. unmasked ID numbers and the Prembly envelope
+ */
+protectedRouter.get("/kyc/records/:type/:id", requirePermission('manage_businesses'), async (req: AuthenticatedAdminRequest, res) => {
+    try {
+        const type = String(req.params.type || "");
+        const id = String(req.params.id || "");
+        if (!["user", "business"].includes(type)) {
+            return res.status(400).json({ success: false, error: "Invalid record type" });
+        }
+        if (type === "user") {
+            const r = await query(
+                `SELECT id::text AS id, 'user' AS type, name, email, phone_number, email_verified, phone_verified,
+                        kyc_status, bvn_status, nin_status, bvn, nin, kyc_data, rejection_reason,
+                        verified_at, created_at
+                 FROM users WHERE id = $1 LIMIT 1`,
+                [id],
+            );
+            if (!r.rows.length) return res.status(404).json({ success: false, error: "User not found" });
+            return res.json({ success: true, record: r.rows[0] });
+        }
+        const r = await query(
+            `SELECT id::text AS id, 'business' AS type, name, email, phone_number, kyc_status,
+                    kyc_rejection_reason AS rejection_reason, cac_number, proof_of_address_url,
+                    address_country, address_state, address_city, address_street, address_house_number,
+                    created_at
+             FROM businesses WHERE id = $1 LIMIT 1`,
+            [id],
+        );
+        if (!r.rows.length) return res.status(404).json({ success: false, error: "Business not found" });
+        return res.json({ success: true, record: r.rows[0] });
+    } catch (error: any) {
+        console.error("Admin KYC record detail error:", error);
+        res.status(500).json({ success: false, error: "Failed to fetch KYC record" });
+    }
+});
+
+/**
+ * @swagger
+ * /admin/kyc/user/{id}/level/{level}/{action}:
+ *   post:
+ *     summary: Approve, reject or reset ONE KYC level of a user (email, phone, BVN, NIN)
+ *     description: |
+ *       approve — marks the level verified (BVN/NIN also flip the overall
+ *         kyc_status to verified and ensure the wallet exists).
+ *       reject  — marks the level failed (BVN/NIN also flip kyc_status to
+ *         rejected); a reason is required.
+ *       reset   — wipes the level back to its pre-submission state so the user
+ *         has to redo that step (BVN/NIN number + record + OTP are cleared and
+ *         the overall kyc_status is recomputed).
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - { in: path, name: id,    required: true, schema: { type: string } }
+ *       - { in: path, name: level, required: true, schema: { type: string, enum: [email, phone, bvn, nin] } }
+ *       - { in: path, name: action, required: true, schema: { type: string, enum: [approve, reject, reset] } }
+ *     requestBody:
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             properties:
+ *               reason: { type: string, description: "Required for reject" }
+ *     responses:
+ *       200:
+ *         description: Updated level summary
+ */
+protectedRouter.post("/kyc/user/:id/level/:level/:action", requirePermission('manage_businesses'), async (req: AuthenticatedAdminRequest, res) => {
+    try {
+        const id = String(req.params.id || "");
+        const level = String(req.params.level || "");
+        const action = String(req.params.action || "");
+        const LEVELS = ["email", "phone", "bvn", "nin"];
+        const ACTIONS = ["approve", "reject", "reset"];
+        if (!LEVELS.includes(level) || !ACTIONS.includes(action)) {
+            return res.status(400).json({ success: false, error: "Invalid KYC level or action" });
+        }
+        const reason = String(req.body?.reason || "").trim();
+        if (action === "reject" && !reason) {
+            return res.status(400).json({ success: false, error: "A rejection reason is required" });
+        }
+
+        const beforeRes = await query(
+            `SELECT id::text AS id, name, email, kyc_status, email_verified, phone_verified,
+                    bvn_status, nin_status, bvn, nin
+             FROM users WHERE id = $1 LIMIT 1`,
+            [id],
+        );
+        const before = beforeRes.rows[0];
+        if (!before) return res.status(404).json({ success: false, error: "User not found" });
+
+        let message = "";
+        const isIdLevel = level === "bvn" || level === "nin";
+        const otherIdVerified = isIdLevel
+            ? (level === "bvn" ? before.nin_status === "verified" : before.bvn_status === "verified")
+            : false;
+
+        if (action === "approve") {
+            if (level === "email") {
+                await query(
+                    `UPDATE users SET email_verified = TRUE, verified_at = COALESCE(verified_at, CURRENT_TIMESTAMP), rejection_reason = NULL WHERE id = $1`,
+                    [id],
+                );
+                message = "Email approved — marked verified";
+            } else if (level === "phone") {
+                await query(
+                    `UPDATE users SET phone_verified = TRUE, rejection_reason = NULL WHERE id = $1`,
+                    [id],
+                );
+                message = "Phone number approved — marked verified";
+            } else {
+                await query(
+                    `UPDATE users SET ${level}_status = 'verified', rejection_reason = NULL, kyc_status = 'verified'
+                     WHERE id = $1`,
+                    [id],
+                );
+                // Keep parity with the self-service flow — verified users get a wallet.
+                try { await createWallet(id, "user"); } catch (walletErr) {
+                    console.error("Admin KYC approve wallet error:", walletErr);
+                }
+                message = `${level.toUpperCase()} approved — marked verified`;
+            }
+        } else if (action === "reject") {
+            if (level === "email") {
+                await query(
+                    `UPDATE users SET email_verified = FALSE, rejection_reason = $1 WHERE id = $2`,
+                    [reason, id],
+                );
+                message = "Email verification rejected";
+            } else if (level === "phone") {
+                await query(
+                    `UPDATE users SET phone_verified = FALSE, rejection_reason = $1 WHERE id = $2`,
+                    [reason, id],
+                );
+                message = "Phone verification rejected";
+            } else {
+                await query(
+                    `UPDATE users SET ${level}_status = 'failed', kyc_status = 'rejected', rejection_reason = $1 WHERE id = $2`,
+                    [reason, id],
+                );
+                message = `${level.toUpperCase()} rejected`;
+                // Best-effort notification so the user knows what to fix.
+                try {
+                    await sendEmail(before.email, before.name, "Verification declined", `
+                        <html>
+                          <body style="font-family: Arial, sans-serif; background-color: #f5f5f5; padding: 20px;">
+                            <div style="max-width: 600px; margin: 0 auto; background-color: white; padding: 30px; border-radius: 8px;">
+                              ${emailLogoHeader(150)}
+                              <h3 style="color: #ef4444;">Verification declined</h3>
+                              <p style="color: #333;">Your ${level.toUpperCase()} verification could not be approved.</p>
+                              <p style="color: #333;"><strong>Reason:</strong> ${reason}</p>
+                              <p style="color: #666;">Please sign in and complete the verification again.</p>
+                            </div>
+                          </body>
+                        </html>
+                    `);
+                } catch (mailErr) {
+                    console.error("Admin KYC reject email error:", mailErr);
+                }
+            }
+        } else {
+            // reset — back to the pre-submission state; the user redoes it.
+            if (level === "email") {
+                await query(
+                    `UPDATE users SET email_verified = FALSE, rejection_reason = NULL WHERE id = $1`,
+                    [id],
+                );
+                message = "Email verification reset — the user must verify again";
+            } else if (level === "phone") {
+                await query(
+                    `UPDATE users SET phone_verified = FALSE, rejection_reason = NULL WHERE id = $1`,
+                    [id],
+                );
+                message = "Phone verification reset — the user must verify again";
+            } else {
+                // Wipe the ID number, its stored Prembly record and any dangling
+                // OTP for that level. The kyc_data envelope is only cleared when
+                // the OTHER id is not verified (it may still hold that record).
+                await query(
+                    `UPDATE users SET
+                        ${level} = NULL,
+                        ${level}_status = 'pending',
+                        rejection_reason = NULL,
+                        otp_hash = CASE WHEN (otp_type IS NULL OR otp_type = $1) THEN NULL ELSE otp_hash END,
+                        otp_expires_at = CASE WHEN (otp_type IS NULL OR otp_type = $1) THEN NULL ELSE otp_expires_at END,
+                        otp_type = CASE WHEN (otp_type IS NULL OR otp_type = $1) THEN NULL ELSE otp_type END,
+                        kyc_data = CASE WHEN $2 THEN NULL ELSE kyc_data END,
+                        kyc_status = $3
+                     WHERE id = $4`,
+                    [level, !otherIdVerified, otherIdVerified ? "verified" : "none", id],
+                );
+                message = `${level.toUpperCase()} reset — the user must complete the process again`;
+            }
+        }
+
+        const afterRes = await query(
+            `SELECT id::text AS id, name, email, kyc_status, email_verified, phone_verified, bvn_status, nin_status
+             FROM users WHERE id = $1 LIMIT 1`,
+            [id],
+        );
+
+        try {
+            await logAuditEvent({
+                businessId: null,
+                userId: (req as any).admin?.id || null,
+                action: `admin.kyc.user.${level}.${action}`,
+                entityType: "user",
+                entityId: id,
+                oldValues: {
+                    kyc_status: before.kyc_status, email_verified: before.email_verified,
+                    phone_verified: before.phone_verified, bvn_status: before.bvn_status,
+                    nin_status: before.nin_status,
+                },
+                newValues: afterRes.rows[0] ? {
+                    kyc_status: afterRes.rows[0].kyc_status, email_verified: afterRes.rows[0].email_verified,
+                    phone_verified: afterRes.rows[0].phone_verified, bvn_status: afterRes.rows[0].bvn_status,
+                    nin_status: afterRes.rows[0].nin_status,
+                } : undefined,
+                reason,
+                ipAddress: req.ip,
+                userAgent: req.get("user-agent"),
+            } as any);
+        } catch (auditErr) {
+            console.error("Admin KYC audit error:", auditErr);
+        }
+
+        res.json({
+            success: true,
+            message,
+            record: afterRes.rows[0] || null,
+        });
+    } catch (error: any) {
+        console.error("Admin KYC level action error:", error);
+        res.status(500).json({ success: false, error: "Failed to update KYC level" });
+    }
+});
+
+/**
+ * @swagger
+ * /admin/kyc/business/{id}/level/poa/reset:
+ *   post:
+ *     summary: Reset a business's proof-of-address — the business must resubmit
+ *     tags: [Admin]
+ *     security:
+ *       - bearerAuth: []
+ *     parameters:
+ *       - { in: path, name: id, required: true, schema: { type: string } }
+ *     responses:
+ *       200:
+ *         description: POA cleared, business kyc_status back to pending
+ */
+protectedRouter.post("/kyc/business/:id/level/poa/reset", requirePermission('manage_businesses'), async (req: AuthenticatedAdminRequest, res) => {
+    try {
+        const { id } = req.params;
+        const beforeRes = await query(`SELECT id, name, email, kyc_status, kyc_rejection_reason FROM businesses WHERE id = $1 LIMIT 1`, [id]);
+        const before = beforeRes.rows[0];
+        if (!before) return res.status(404).json({ success: false, error: "Business not found" });
+
+        await query(
+            `UPDATE businesses SET
+                proof_of_address_url = NULL,
+                address_country = NULL, address_state = NULL, address_city = NULL,
+                address_street = NULL, address_house_number = NULL,
+                kyc_status = 'pending', kyc_rejection_reason = NULL
+             WHERE id = $1`,
+            [id],
+        );
+
+        try {
+            await logAuditEvent({
+                businessId: id,
+                userId: (req as any).admin?.id || null,
+                action: "admin.kyc.business.poa.reset",
+                entityType: "business",
+                entityId: id,
+                oldValues: { kyc_status: before.kyc_status, rejection_reason: before.kyc_rejection_reason },
+                newValues: { kyc_status: "pending", rejection_reason: null },
+                ipAddress: req.ip,
+                userAgent: req.get("user-agent"),
+            } as any);
+        } catch (auditErr) {
+            console.error("Admin KYC audit error:", auditErr);
+        }
+
+        res.json({ success: true, message: "Proof of address reset — the business must resubmit" });
+    } catch (error: any) {
+        console.error("Admin business POA reset error:", error);
+        res.status(500).json({ success: false, error: "Failed to reset proof of address" });
     }
 });
 

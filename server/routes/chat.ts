@@ -1368,8 +1368,16 @@ export const sendMessage: RequestHandler = async (
               // inApp: true — every received message must also land in the
               // in-app notifications panel (createNotification mirrors it into
               // the notifications table + sockets), not just the OS tray.
-              // businessId is required for that mirror to insert.
-              { inApp: true, type: "chat_message", businessId },
+              // actionUrl makes the mirror insert for PERSONAL users too
+              // (the mirror used to gate on businessId only, so personal chat
+              // messages never reached the bell) and gives every surface a
+              // one-tap deep link to the EXACT conversation.
+              {
+                inApp: true,
+                type: "chat_message",
+                businessId,
+                actionUrl: `/chat?conversation=${conversationId}`,
+              },
             ).catch(() => {});
 
             // Fallback channel: Web Push (VAPID) for callees whose BROWSER is

@@ -1235,34 +1235,46 @@ export const joinCall: RequestHandler = async (
       // devices whose socket is dead. No socket exists on this REST path, so
       // the joiner's own user room is skipped entirely (equivalent of the
       // socket path's socket.to exclusion).
+      //
+      // RING-KILL FIX: the CALLER's own dial-join is NOT an answer. Mobile
+      // dialling REST-joins its own call ~0.5-1s after POST /calls (a
+      // registration step), which used to broadcast ring-stopped +
+      // pushCallCancelled("answered_elsewhere") to the still-ringing callee —
+      // mobile-to-mobile calls died after one beep and never rang again on
+      // redial. Only a join by someone OTHER than the creator may stop the
+      // ring; the creator joining their own room keeps every callee ringing
+      // until a real accept happens.
       // -------------------------------------------------------------------
-      try {
-        const othersRes = await query(
-          `SELECT DISTINCT user_id FROM call_participants WHERE call_id = $1 AND user_id <> $2`,
-          [actualId, userId],
-        );
-        const otherIds: string[] = othersRes.rows.map((r: any) => String(r.user_id)).filter(Boolean);
-        const stopRingEvent = { callId: actualId, callCode: call.callCode || null, acceptedBy: userId };
-        for (const pid of otherIds) {
-          if (pid !== creatorId) {
-            io.to(`user:${pid}`).emit("call:ring-stopped", stopRingEvent);
+      const dialOwnerId = callState.created_by || callState.host_id;
+      if (dialOwnerId && dialOwnerId !== userId) {
+        try {
+          const othersRes = await query(
+            `SELECT DISTINCT user_id FROM call_participants WHERE call_id = $1 AND user_id <> $2`,
+            [actualId, userId],
+          );
+          const otherIds: string[] = othersRes.rows.map((r: any) => String(r.user_id)).filter(Boolean);
+          const stopRingEvent = { callId: actualId, callCode: call.callCode || null, acceptedBy: userId };
+          for (const pid of otherIds) {
+            if (pid !== dialOwnerId) {
+              io.to(`user:${pid}`).emit("call:ring-stopped", stopRingEvent);
+            }
           }
-        }
-        const pushTargets = otherIds.filter((pid) => pid !== creatorId);
-        if (pushTargets.length) {
-          pushCallCancelled(pushTargets, {
+          const pushTargets = otherIds.filter((pid) => pid !== dialOwnerId);
+          if (pushTargets.length) {
+            pushCallCancelled(pushTargets, {
+              callId: actualId,
+              callerId: userId,
+              reason: "answered_elsewhere",
+            });
+          }
+          // The joiner's OWN backgrounded devices also dismiss silently (no
+          // callerId here so the helper's self-filter does not drop the send).
+          pushCallCancelled([userId], {
             callId: actualId,
-            callerId: userId,
             reason: "answered_elsewhere",
           });
-        }
-        // The joiner's OWN backgrounded devices also dismiss silently (no
-        // callerId here so the helper's self-filter does not drop the send).
-        pushCallCancelled([userId], {
-          callId: actualId,
-          reason: "answered_elsewhere",
-        });
-      } catch { /* ring-stop is best-effort */ }
+        } catch { /* ring-stop is best-effort */ }
+      }
     }
 
     const response: ApiResponse<any> = {
@@ -2199,17 +2211,38 @@ export const validateCallAccess: RequestHandler = async (
     // ("invalid input syntax for type uuid") -> 500 "Failed to validate call
     // access". Comparing `id::text = $1` instead accepts both call codes and
     // UUIDs without any cast error.
-    const result = await query(
-      `SELECT id, business_id as "businessId", type, status, started_at as "startedAt", 
-              ended_at as "endedAt", call_code as "callCode",
-              waiting_room_enabled as "waitingRoomEnabled",
-              max_participants as "maxParticipants", host_id as "hostId",
-              co_host_id as "coHostId", created_by as "createdById", password,
-              recording_enabled as "recordingEnabled", is_group_call as "isGroupCall"
+    const callColumns = `id, business_id as "businessId", type, status, started_at as "startedAt",
+            ended_at as "endedAt", call_code as "callCode",
+            waiting_room_enabled as "waitingRoomEnabled",
+            max_participants as "maxParticipants", host_id as "hostId",
+            co_host_id as "coHostId", created_by as "createdById", password,
+            recording_enabled as "recordingEnabled", is_group_call as "isGroupCall"`;
+    let result = await query(
+      `SELECT ${callColumns}
        FROM calls
        WHERE (call_code = $1 OR id::text = $1) AND business_id IS NOT DISTINCT FROM $2`,
       [code, businessId],
     );
+
+    // CROSS-APP PICKUP FIX (mirrors getCallByCode/joinCall/getCallById — this
+    // was the ONLY call lookup missing the fallback): a PERSONAL-origin call
+    // (business_id NULL) dialled from the mobile app must be validatable from
+    // the web too, including sessions that carry a workspace scope. Without
+    // this the callee tapped the incoming-call notification and JoinCall
+    // rendered "Call Not Found — the call link you used may be expired or
+    // invalid" even though the call was live and ringing.
+    if (result.rows.length === 0) {
+      result = await query(
+        `SELECT ${callColumns}
+         FROM calls
+         WHERE (call_code = $1 OR id::text = $1) AND (
+           type = 'live'
+           OR business_id IS NULL
+           OR EXISTS (SELECT 1 FROM call_participants cp WHERE cp.call_id = calls.id AND cp.user_id = $2)
+         ) LIMIT 1`,
+        [code, userId],
+      );
+    }
 
     if (result.rows.length === 0) {
       return res.status(404).json({

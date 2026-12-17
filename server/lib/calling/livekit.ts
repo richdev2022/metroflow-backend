@@ -111,7 +111,12 @@ export async function isLiveKitReachable(): Promise<boolean> {
   }
   let reachable = false;
   try {
-    await withTimeout(getRoomService().listRooms(), 2500);
+    // 1.5s cap (was 2.5s): this probe sits on the credential-mint path of
+    // EVERY join, so a slow first listRooms() directly adds to the caller's
+    // "call takes forever to connect" window. A healthy LiveKit answers in
+    // well under 1s; anything slower degrades to MediaSoup rather than
+    // stalling the dial.
+    await withTimeout(getRoomService().listRooms(), 1500);
     reachable = true;
   } catch {
     reachable = false;

@@ -570,7 +570,7 @@ export async function getRoutingStatusSnapshot() {
     prestmit: {
       configured: prestmit.isPrestmitConfigured(),
       sandbox: prestmit.isPrestmitSandbox(),
-      pin_configured: !!process.env.PRESTMIT_ACCOUNT_PIN,
+      pin_configured: await prestmit.prestmitPinConfigured(),
     },
     sogo: { configured: sogo.isSogoConfigured(), sandbox: sogo.isSogoSandbox() },
   };

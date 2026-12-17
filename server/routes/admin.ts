@@ -5523,12 +5523,19 @@ protectedRouter.put("/calling/provider", async (req, res) => {
     }
 });
 
-// List all virtual accounts (per provider) with wallet ownership context
+// List all virtual accounts (per provider) with wallet ownership context.
+// Paginated + searchable (account number / name / owner email / business) +
+// filterable (provider, bank code, active flag, date range).
 protectedRouter.get("/virtual-accounts", async (req, res) => {
     try {
         const page = parseInt(req.query.page as string) || 1;
-        const limit = parseInt(req.query.limit as string) || 20;
+        const limit = Math.min(parseInt(req.query.limit as string) || 20, 100);
         const provider = req.query.provider as string;
+        const bank = req.query.bank as string;
+        const active = req.query.active as string;
+        const from = req.query.from as string;
+        const to = req.query.to as string;
+        const q = (req.query.q as string || "").trim();
         const offset = (page - 1) * limit;
 
         const params: any[] = [];
@@ -5537,8 +5544,37 @@ protectedRouter.get("/virtual-accounts", async (req, res) => {
             params.push(provider);
             where += ` AND va.payment_provider = $${params.length}`;
         }
+        if (bank) {
+            params.push(bank);
+            where += ` AND va.bank_code = $${params.length}`;
+        }
+        if (active === "true" || active === "false") {
+            params.push(active === "true");
+            where += ` AND va.is_active = $${params.length}`;
+        }
+        if (from) {
+            params.push(new Date(from));
+            where += ` AND va.created_at >= $${params.length}`;
+        }
+        if (to) {
+            params.push(new Date(to));
+            where += ` AND va.created_at <= $${params.length}`;
+        }
+        if (q) {
+            const like = `%${q}%`;
+            params.push(like);
+            const qi = params.length;
+            where += ` AND (va.virtual_account_number ILIKE $${qi} OR va.account_name ILIKE $${qi}
+                        OR va.customer_identifier ILIKE $${qi}
+                        OR u.email ILIKE $${qi} OR u.name ILIKE $${qi} OR u.phone_number ILIKE $${qi}
+                        OR b.name ILIKE $${qi})`;
+        }
 
-        const countRes = await query(`SELECT COUNT(*)::int AS total FROM virtual_accounts va ${where}`, params);
+        const countRes = await query(`SELECT COUNT(*)::int AS total FROM virtual_accounts va
+             LEFT JOIN wallets w ON va.wallet_id = w.id
+             LEFT JOIN users u ON w.user_id = u.id
+             LEFT JOIN businesses b ON w.business_id = b.id
+             ${where}`, params);
         const rows = await query(
             `SELECT va.id, va.virtual_account_number, va.bank_code, va.account_name,
                     va.payment_provider, va.customer_identifier, va.is_active, va.created_at,
@@ -5555,10 +5591,18 @@ protectedRouter.get("/virtual-accounts", async (req, res) => {
             [...params, limit, offset]
         );
 
+        // Facet values for the filter dropdowns.
+        const providersRes = await query(`SELECT DISTINCT payment_provider FROM virtual_accounts ORDER BY payment_provider`);
+        const banksRes = await query(`SELECT DISTINCT bank_code FROM virtual_accounts ORDER BY bank_code`);
+
         res.json({
             success: true,
             data: rows.rows,
             pagination: { page, limit, total: countRes.rows[0]?.total || 0 },
+            facets: {
+                providers: providersRes.rows.map((r: any) => r.payment_provider).filter(Boolean),
+                banks: banksRes.rows.map((r: any) => r.bank_code).filter(Boolean),
+            },
         });
     } catch (error) {
         console.error("Admin list virtual accounts error:", error);
@@ -6823,8 +6867,12 @@ protectedRouter.post("/virtual-accounts/:walletId/regenerate", requirePermission
             return res.status(400).json({ success: false, error: "Business owner has no BVN on file" });
         }
 
-        const { getProvider } = await import("../services/providers/factory");
-        const provider = getProvider(wallet.payment_provider || undefined);
+        const { getProvider, getActiveProviderName } = await import("../services/providers/factory");
+        // Regeneration MUST use the admin-managed ACTIVE provider (owner
+        // requirement) — previously it re-pinned the wallet's OLD provider,
+        // so a Flutterwave-active deployment kept regenerating on Monnify.
+        const providerName = (await getActiveProviderName().catch(() => null)) || wallet.payment_provider || undefined;
+        const provider = getProvider(providerName);
         const vaResponse = await provider.createBusinessVirtualAccount({
             bvn: owner.bvn,
             nin: owner.nin || "12345678901",
@@ -6876,149 +6924,13 @@ protectedRouter.post("/virtual-accounts/:walletId/regenerate", requirePermission
 
 
 /**
- * POST /admin/virtual-accounts/regenerate-bulk
- * Regenerate business-wallet virtual accounts so the account NAME is the
- * BUSINESS name (not the owner's personal name).
- * Body:
- *   { all: true }                      -> every business wallet
- *   { businessId }                     -> one business
- *   { userId }                         -> the business that user belongs to
- *                                        (as owner/admin)
- * Uses the ACTIVE payment provider; per-wallet results are returned.
+ * POST /admin/virtual-accounts/regenerate-bulk   (MAKER-CHECKER gated)
+ * Bulk-regenerate virtual accounts so the account NAME is the BUSINESS name
+ * (not the owner's personal name). Implemented in the MAKER-CHECKER SECTION
+ * at the bottom of this file: this route now only RECORDS an approval request
+ * (with all/businessId/userId/walletIds[] scope); a different admin's approval
+ * executes the regeneration on the then-active provider.
  */
-protectedRouter.post("/virtual-accounts/regenerate-bulk", requirePermission('manage_finance'), async (req: AuthenticatedAdminRequest, res) => {
-    try {
-        const { all, businessId, userId } = req.body || {};
-        let walletIds: string[] = [];
-
-        if (all) {
-            const r = await query(
-                `SELECT id FROM wallets WHERE business_id IS NOT NULL ORDER BY created_at DESC`,
-            );
-            walletIds = r.rows.map((row: any) => row.id);
-        } else if (businessId) {
-            const r = await query(`SELECT id FROM wallets WHERE business_id = $1`, [businessId]);
-            walletIds = r.rows.map((row: any) => row.id);
-        } else if (userId) {
-            const userRes = await query(`SELECT business_id FROM users WHERE id = $1`, [userId]);
-            const userBizId = userRes.rows[0]?.business_id;
-            if (!userBizId) {
-                return res.status(400).json({ success: false, error: "User has no business" });
-            }
-            const r = await query(`SELECT id FROM wallets WHERE business_id = $1`, [userBizId]);
-            walletIds = r.rows.map((row: any) => row.id);
-        } else {
-            return res.status(400).json({ success: false, error: "Provide all=true, businessId or userId" });
-        }
-
-        const { getProvider, getActiveProviderName } = await import("../services/providers/factory");
-        const activeProviderName = await getActiveProviderName().catch(() => null);
-
-        const results: any[] = [];
-        for (const walletId of walletIds) {
-            try {
-                const walletRes = await query(
-                    `SELECT w.*, b.name AS business_name FROM wallets w JOIN businesses b ON b.id = w.business_id WHERE w.id = $1`,
-                    [walletId],
-                );
-                if (walletRes.rows.length === 0) {
-                    results.push({ wallet_id: walletId, success: false, error: "Wallet not found" });
-                    continue;
-                }
-                const wallet = walletRes.rows[0];
-
-                const ownerRes = await query(
-                    `SELECT id, bvn, nin, phone_number FROM users WHERE business_id = $1 AND role IN ('owner','admin') ORDER BY CASE WHEN role = 'owner' THEN 0 ELSE 1 END LIMIT 1`,
-                    [wallet.business_id],
-                );
-                const owner = ownerRes.rows[0];
-                if (!owner?.bvn) {
-                    results.push({ wallet_id: walletId, business: wallet.business_name, success: false, error: "No owner/admin BVN on file" });
-                    continue;
-                }
-
-                const provider = getProvider(activeProviderName || undefined);
-                const vaResponse = await provider.createBusinessVirtualAccount({
-                    bvn: owner.bvn,
-                    nin: owner.nin || "12345678901",
-                    businessName: wallet.business_name,
-                    customerIdentifier: `BIZ-${String(wallet.business_id).substring(0, 8)}`,
-                    phoneNumber: owner.phone_number || "08000000000",
-                    beneficiaryAccount: wallet.beneficiary_account || "0000000000",
-                } as any);
-
-                let vaNumber: string | null = null;
-                let bankCode = '058';
-                if (provider.name === 'flutterwave') {
-                    if (vaResponse?.status === 'success' && vaResponse?.data?.account_number) {
-                        vaNumber = String(vaResponse.data.account_number);
-                        bankCode = vaResponse.data.bank_code || '058';
-                    }
-                } else if (provider.name === 'monnify') {
-                    if (vaResponse?.requestSuccessful) {
-                        const accounts = vaResponse?.responseBody?.accounts;
-                        vaNumber = accounts?.[0]?.accountNumber || null;
-                        bankCode = accounts?.[0]?.bankCode || '058';
-                    }
-                } else if (provider.name === 'squad') {
-                    if (vaResponse?.success && vaResponse?.data) {
-                        vaNumber = vaResponse.data.virtual_account_number;
-                        bankCode = vaResponse.data.bank_code || '058';
-                    }
-                }
-
-                if (!vaNumber) {
-                    const errMsg = vaResponse?.responseMessage || vaResponse?.message || "Provider failed to recreate the virtual account";
-                    results.push({ wallet_id: walletId, business: wallet.business_name, success: false, error: errMsg });
-                    continue;
-                }
-
-                // Legacy columns on the wallets row.
-                await query(
-                    `UPDATE wallets SET virtual_account_number = $1, bank_code = $2, account_name = $3, payment_provider = $4, updated_at = CURRENT_TIMESTAMP WHERE id = $5`,
-                    [vaNumber, bankCode, wallet.business_name, provider.name, walletId],
-                );
-                // AND the virtual_accounts row the wallet screen actually reads —
-                // keep it in sync so both surfaces show the business name.
-                const existingVa = await query(
-                    `SELECT id FROM virtual_accounts WHERE wallet_id = $1 AND payment_provider = $2`,
-                    [walletId, provider.name],
-                );
-                if (existingVa.rows.length > 0) {
-                    await query(
-                        `UPDATE virtual_accounts SET virtual_account_number = $1, bank_code = $2, account_name = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $4`,
-                        [vaNumber, bankCode, wallet.business_name, existingVa.rows[0].id],
-                    );
-                } else {
-                    await query(
-                        `INSERT INTO virtual_accounts (wallet_id, payment_provider, virtual_account_number, bank_code, account_name, customer_identifier, beneficiary_account, provider_metadata)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-                        [walletId, provider.name, vaNumber, bankCode, wallet.business_name, `BIZ-${String(wallet.business_id).substring(0, 8)}`, "0000000000", JSON.stringify(vaResponse)],
-                    );
-                }
-
-                results.push({
-                    wallet_id: walletId,
-                    business: wallet.business_name,
-                    success: true,
-                    account_number: vaNumber,
-                    bank_code: bankCode,
-                    account_name: wallet.business_name,
-                });
-            } catch (err: any) {
-                results.push({ wallet_id: walletId, success: false, error: err?.message || "Regeneration failed" });
-            }
-        }
-
-        res.json({
-            success: true,
-            message: `Regenerated ${results.filter((r) => r.success).length}/${results.length} business wallet(s)`,
-            data: results,
-        });
-    } catch (error: any) {
-        res.status(500).json({ success: false, error: error.message || "Failed to regenerate business wallets" });
-    }
-});
 
 /**
  * POST /admin/virtual-accounts/clear
@@ -7033,6 +6945,25 @@ protectedRouter.post("/virtual-accounts/clear", requirePermission('manage_financ
         const { business_id, wallet_id, user_id, provider, all } = req.body || {};
         if (!business_id && !wallet_id && !user_id && !provider && !all) {
             return res.status(400).json({ success: false, error: "Provide provider, business_id, wallet_id, user_id, or all=true" });
+        }
+
+        // Maker-checker: GLOBAL clears (a whole provider, or every provider)
+        // are catastrophic if wrong — they must be approved by a different
+        // admin first. Owner-scoped clears (wallet_id/user_id/business_id)
+        // stay direct because they repair one customer.
+        if (provider || all) {
+            const scopeLabel = all ? "every provider (ALL virtual accounts)" : `provider "${provider}"`;
+            const request = await createApprovalRequest({
+                requestType: "va_delete",
+                summary: `Delete ALL virtual accounts on ${scopeLabel}`,
+                payload: { provider: provider || null, all: !!all, __initiatedBy: req.admin!.adminId },
+                req,
+            });
+            return res.json({
+                success: true,
+                message: "Virtual account clear submitted for approval — it will execute once a different admin approves it",
+                data: { approvalRequest: request },
+            });
         }
 
         const vaParams: any[] = [];
@@ -8584,101 +8515,6 @@ protectedRouter.post("/wallets/reconcile", requirePermission("manage_finance"), 
   }
 });
 
-protectedRouter.post("/ledger-adjustments", requirePermission("manage_finance"), async (req: AuthenticatedAdminRequest, res) => {
-  try {
-    const admin = req.admin;
-    if (!admin?.adminId) {
-      return res.status(401).json({ success: false, error: "Admin authentication required" });
-    }
-
-    const ledgerType = String(req.body?.ledgerType ?? "").toLowerCase() as LedgerType;
-    const direction = String(req.body?.direction ?? "").toLowerCase();
-    const currency = String(req.body?.currency ?? "NGN").toUpperCase().trim();
-    const amount = Number(req.body?.amount);
-    const narration = String(req.body?.narration ?? "").trim();
-    const allowNegative = req.body?.allowNegative === true;
-
-    if (ledgerType !== "platform" && ledgerType !== "revenue") {
-      return res.status(400).json({ success: false, error: "ledgerType must be 'platform' or 'revenue'" });
-    }
-    if (direction !== "credit" && direction !== "debit") {
-      return res.status(400).json({ success: false, error: "direction must be 'credit' or 'debit'" });
-    }
-    if (!/^[A-Z]{3}$/.test(currency)) {
-      return res.status(400).json({ success: false, error: "currency must be a 3-letter code (e.g. NGN)" });
-    }
-    if (!Number.isFinite(amount) || amount <= 0) {
-      return res.status(400).json({ success: false, error: "amount must be a positive number" });
-    }
-    if (narration.length < 3) {
-      return res.status(400).json({ success: false, error: "narration is required (min 3 chars) — explain WHY the ledger is being adjusted" });
-    }
-
-    const balanceBefore = await readLedgerBalance(ledgerType, currency);
-    if (direction === "debit" && !allowNegative && balanceBefore < amount) {
-      return res.status(400).json({
-        success: false,
-        error: `Insufficient ${ledgerType} ledger balance: ${balanceBefore.toFixed(2)} ${currency} available, ${amount.toFixed(2)} ${currency} requested. Credit the ledger first or pass allowNegative to force an overdraw.`,
-      });
-    }
-
-    // Deterministic adjustment reference so the ledger history row and the
-    // audit row cross-reference each other (helpers append -REVENUE-* suffixes
-    // for the revenue ledger).
-    const reference = `ADJ-${ledgerType.toUpperCase()}-${direction.toUpperCase()}-${Date.now()}-${Math.floor(Math.random() * 100000)}`;
-    const description = `Ledger adjustment (${direction}) — ${narration} [by admin ${admin.adminId}]`;
-
-    if (ledgerType === "platform") {
-      if (direction === "credit") {
-        await creditPlatformWallet(amount, currency, reference, description);
-      } else {
-        await debitPlatformWallet(amount, currency, reference, description);
-      }
-    } else {
-      if (direction === "credit") {
-        await creditRevenueWallet(amount, currency, reference, description, null);
-      } else {
-        await debitRevenueWallet(amount, currency, reference, description);
-      }
-    }
-
-    const balanceAfter = await readLedgerBalance(ledgerType, currency);
-
-    // Audit snapshot of WHO adjusted (admin table is the source of truth for
-    // email/name — role changes later must not rewrite history).
-    const adminRow = await query(`SELECT email, name FROM platform_admins WHERE id = $1 LIMIT 1`, [admin.adminId]);
-
-    const insert = await query(
-      `INSERT INTO ledger_adjustments
-        (ledger_type, direction, currency, amount, balance_before, balance_after,
-         narration, reference, admin_id, admin_email, admin_name, ip, user_agent)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-       RETURNING *`,
-      [
-        ledgerType,
-        direction,
-        currency,
-        amount.toFixed(2),
-        balanceBefore.toFixed(2),
-        balanceAfter.toFixed(2),
-        narration,
-        reference,
-        admin.adminId,
-        adminRow.rows[0]?.email ?? null,
-        adminRow.rows[0]?.name ?? null,
-        (req.headers["x-forwarded-for"] as string)?.split(",")[0]?.trim() || req.ip || null,
-        (req.headers["user-agent"] as string)?.slice(0, 500) || null,
-      ]
-    );
-
-    console.log(`[admin] LEDGER ADJUSTMENT ${direction} ${amount.toFixed(2)} ${currency} on ${ledgerType} ledger by ${adminRow.rows[0]?.email ?? admin.adminId}: ${narration} (${balanceBefore.toFixed(2)} -> ${balanceAfter.toFixed(2)}) ref=${reference}`);
-
-    res.json({ success: true, message: `${direction === "credit" ? "Credited" : "Debited"} ${amount.toFixed(2)} ${currency} on the ${ledgerType} ledger`, data: insert.rows[0] });
-  } catch (error: any) {
-    console.error("Ledger adjustment error:", error);
-    res.status(500).json({ success: false, error: error.message || "Failed to adjust ledger" });
-  }
-});
 
 protectedRouter.get("/ledger-adjustments", requirePermission("manage_finance"), async (req: AuthenticatedAdminRequest, res) => {
   try {
@@ -8848,5 +8684,902 @@ protectedRouter.put("/settings/poll", requirePermission('manage_settings'), asyn
         res.status(500).json({ success: false, error: error.message || "Failed to save poll settings" });
     }
 });
+
+// ===========================================================================
+// MAKER-CHECKER APPROVAL WORKFLOW (MF-MC)
+//
+// Critical finance actions are no longer executed by the initiating admin
+// straight away. Every critical action now becomes an `admin_approval_requests`
+// row (status=pending). A DIFFERENT admin (same `manage_finance` permission —
+// the initiator can never approve their own request) reviews and approves it,
+// and only then is the action executed by the executor below.
+//
+// Gated actions (request_type):
+//   ledger_adjustment   — platform / revenue ledger credit/debit
+//   user_wallet_adjust  — credit/debit a customer wallet (the ops repair for
+//                         "wallet balance is not accurate")
+//   va_regenerate_bulk  — bulk virtual-account regeneration (all / multi-select)
+//   va_delete           — delete a user's virtual account (incl. global clears)
+//
+// Every request stores the full payload snapshot so an approval always
+// executes EXACTLY what was initiated, even if settings changed meanwhile.
+// All lists are paginated with search + filters.
+// ===========================================================================
+
+type ApprovalType = "ledger_adjustment" | "user_wallet_adjust" | "va_regenerate_bulk" | "va_delete";
+
+let approvalSchemaReady: Promise<void> | null = null;
+async function ensureApprovalSchema(): Promise<void> {
+  if (!approvalSchemaReady) {
+    approvalSchemaReady = (async () => {
+      await query(`CREATE TABLE IF NOT EXISTS admin_approval_requests (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        request_type VARCHAR(48) NOT NULL,
+        status VARCHAR(24) NOT NULL DEFAULT 'pending',
+        summary TEXT,
+        payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+        result JSONB,
+        initiated_by UUID,
+        initiated_by_email TEXT,
+        initiated_by_name TEXT,
+        approver_id UUID,
+        approver_email TEXT,
+        approver_name TEXT,
+        decision_note TEXT,
+        executed_at TIMESTAMPTZ,
+        ip TEXT,
+        user_agent TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`);
+      await query(`CREATE INDEX IF NOT EXISTS idx_approval_requests_status ON admin_approval_requests (status, created_at DESC)`);
+      await query(`CREATE INDEX IF NOT EXISTS idx_approval_requests_type ON admin_approval_requests (request_type, created_at DESC)`);
+    })().catch((e) => { approvalSchemaReady = null; throw e; });
+  }
+  return approvalSchemaReady;
+}
+
+async function adminIdentity(adminId: string): Promise<{ email: string | null; name: string | null }> {
+  const r = await query(`SELECT email, name FROM platform_admins WHERE id = $1 LIMIT 1`, [adminId]);
+  return { email: r.rows[0]?.email ?? null, name: r.rows[0]?.name ?? null };
+}
+
+async function createApprovalRequest(opts: {
+  requestType: ApprovalType;
+  summary: string;
+  payload: Record<string, unknown>;
+  req: AuthenticatedAdminRequest;
+}): Promise<any> {
+  await ensureApprovalSchema();
+  const admin = opts.req.admin!;
+  const identity = await adminIdentity(admin.adminId);
+  const r = await query(
+    `INSERT INTO admin_approval_requests
+       (request_type, status, summary, payload, initiated_by, initiated_by_email, initiated_by_name, ip, user_agent)
+     VALUES ($1, 'pending', $2, $3::jsonb, $4, $5, $6, $7, $8)
+     RETURNING *`,
+    [
+      opts.requestType,
+      opts.summary,
+      JSON.stringify(opts.payload),
+      admin.adminId,
+      identity.email,
+      identity.name,
+      (opts.req.headers["x-forwarded-for"] as string)?.split(",")[0]?.trim() || opts.req.ip || null,
+      (opts.req.headers["user-agent"] as string)?.slice(0, 500) || null,
+    ],
+  );
+  try {
+    await logAuditEvent({
+      action: "approval_request_created",
+      entityType: "admin_approval_requests",
+      entityId: r.rows[0].id,
+      newValues: { type: opts.requestType, summary: opts.summary, payload: opts.payload },
+    });
+  } catch { /* audit is best-effort */ }
+  return r.rows[0];
+}
+
+// ---------------------------------------------------------------------------
+// EXECUTORS — each runs ONLY on approval, under the approver's identity.
+// ---------------------------------------------------------------------------
+
+async function performLedgerAdjustment(actorAdminId: string, p: any) {
+  const ledgerType = String(p.ledgerType ?? "").toLowerCase() as LedgerType;
+  const direction = String(p.direction ?? "").toLowerCase();
+  const currency = String(p.currency ?? "NGN").toUpperCase().trim();
+  const amount = Number(p.amount);
+  const narration = String(p.narration ?? "").trim();
+  const allowNegative = p.allowNegative === true;
+  if (ledgerType !== "platform" && ledgerType !== "revenue") throw new Error("ledgerType must be 'platform' or 'revenue'");
+  if (direction !== "credit" && direction !== "debit") throw new Error("direction must be 'credit' or 'debit'");
+  if (!/^[A-Z]{3}$/.test(currency)) throw new Error("currency must be a 3-letter code");
+  if (!Number.isFinite(amount) || amount <= 0) throw new Error("amount must be a positive number");
+
+  const balanceBefore = await readLedgerBalance(ledgerType, currency);
+  if (direction === "debit" && !allowNegative && balanceBefore < amount) {
+    throw new Error(`Insufficient ${ledgerType} ledger balance: ${balanceBefore.toFixed(2)} ${currency} available, ${amount.toFixed(2)} ${currency} requested.`);
+  }
+
+  const reference = `ADJ-${ledgerType.toUpperCase()}-${direction.toUpperCase()}-${Date.now()}-${Math.floor(Math.random() * 100000)}`;
+  const description = `Ledger adjustment (${direction}) — ${narration} [approved; initiated by admin ${p.__initiatedBy ?? "n/a"}, executed by admin ${actorAdminId}]`;
+
+  if (ledgerType === "platform") {
+    if (direction === "credit") await creditPlatformWallet(amount, currency, reference, description);
+    else await debitPlatformWallet(amount, currency, reference, description);
+  } else {
+    if (direction === "credit") await creditRevenueWallet(amount, currency, reference, description, null);
+    else await debitRevenueWallet(amount, currency, reference, description);
+  }
+  const balanceAfter = await readLedgerBalance(ledgerType, currency);
+
+  const identity = await adminIdentity(actorAdminId);
+  await query(
+    `INSERT INTO ledger_adjustments
+      (ledger_type, direction, currency, amount, balance_before, balance_after,
+       narration, reference, admin_id, admin_email, admin_name)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+     RETURNING *`,
+    [ledgerType, direction, currency, amount.toFixed(2), balanceBefore.toFixed(2), balanceAfter.toFixed(2),
+     narration, reference, actorAdminId, identity.email, identity.name],
+  );
+  return { reference, ledgerType, direction, currency, amount, balanceBefore, balanceAfter };
+}
+
+async function performUserWalletAdjust(actorAdminId: string, p: any) {
+  const walletId = String(p.walletId ?? "");
+  const direction = String(p.direction ?? "").toLowerCase();
+  const amount = Number(p.amount);
+  const narration = String(p.narration ?? "").trim();
+  const allowNegative = p.allowNegative === true;
+  if (!walletId) throw new Error("walletId is required");
+  if (direction !== "credit" && direction !== "debit") throw new Error("direction must be 'credit' or 'debit'");
+  if (!Number.isFinite(amount) || amount <= 0) throw new Error("amount must be a positive number");
+  if (narration.length < 3) throw new Error("narration is required (min 3 chars)");
+
+  const walletRes = await query(`SELECT * FROM wallets WHERE id = $1 LIMIT 1`, [walletId]);
+  const wallet = walletRes.rows[0];
+  if (!wallet) throw new Error("Wallet not found");
+
+  // Ownership re-verification at execution time (payload snapshot may be stale).
+  if (p.userId && wallet.user_id && wallet.user_id !== p.userId) throw new Error("Wallet no longer belongs to the selected user");
+  if (p.businessId && wallet.business_id && wallet.business_id !== p.businessId) throw new Error("Wallet no longer belongs to the selected business");
+
+  const balanceBefore = Number(wallet.balance ?? 0);
+  if (direction === "debit" && !allowNegative && balanceBefore < amount) {
+    throw new Error(`Insufficient wallet balance: ${balanceBefore.toFixed(2)} ${wallet.currency} available, ${amount.toFixed(2)} requested.`);
+  }
+
+  const { creditWallet, debitWallet, insertTransaction } = await import("../features/personal/personal-utils");
+  const reference = `ADJ-USER-${direction.toUpperCase()}-${Date.now()}-${Math.floor(Math.random() * 100000)}`;
+  const description = `Admin balance ${direction} — ${narration} [initiated by admin ${p.__initiatedBy ?? "n/a"}, approved by admin ${actorAdminId}]`;
+
+  if (direction === "credit") await creditWallet(walletId, amount);
+  else await debitWallet(walletId, amount);
+
+  await insertTransaction({
+    userId: wallet.user_id ?? null,
+    businessId: wallet.business_id ?? null,
+    walletId,
+    reference,
+    type: direction as "credit" | "debit",
+    transactionType: "adjustment",
+    amount,
+    currency: wallet.currency || "NGN",
+    status: "success",
+    description,
+  });
+
+  const afterRes = await query(`SELECT balance FROM wallets WHERE id = $1`, [walletId]);
+  const balanceAfter = Number(afterRes.rows[0]?.balance ?? 0);
+
+  // Mirror into the ledger_adjustments audit trail (same trail the
+  // platform/revenue corrections write to — ledger_type 'user_wallet').
+  const identity = await adminIdentity(actorAdminId);
+  try {
+    await query(
+      `INSERT INTO ledger_adjustments
+        (ledger_type, direction, currency, amount, balance_before, balance_after,
+         narration, reference, admin_id, admin_email, admin_name)
+       VALUES ('user_wallet', $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      [direction, wallet.currency || "NGN", amount.toFixed(2), balanceBefore.toFixed(2), balanceAfter.toFixed(2),
+       narration, reference, actorAdminId, identity.email, identity.name],
+    );
+  } catch { /* schema may vary — the transactions row is the durable record */ }
+
+  return { reference, walletId, direction, currency: wallet.currency || "NGN", amount, balanceBefore, balanceAfter };
+}
+
+async function resolveBulkRegenWallets(p: any): Promise<string[]> {
+  if (Array.isArray(p.walletIds) && p.walletIds.length > 0) return p.walletIds.map(String);
+  if (p.all) {
+    const r = await query(`SELECT id FROM wallets WHERE business_id IS NOT NULL ORDER BY created_at DESC`);
+    return r.rows.map((row: any) => row.id);
+  }
+  if (p.businessId) {
+    const r = await query(`SELECT id FROM wallets WHERE business_id = $1`, [p.businessId]);
+    return r.rows.map((row: any) => row.id);
+  }
+  if (p.userId) {
+    const r = await query(
+      `SELECT id FROM wallets WHERE business_id IN (SELECT business_id FROM users WHERE id = $1)`,
+      [p.userId],
+    );
+    return r.rows.map((row: any) => row.id);
+  }
+  return [];
+}
+
+/** Regenerate ONE business wallet's VA on the given provider. Shared by the
+ * executor; mirrors the envelope parsing used by the direct endpoints. */
+async function regenerateWalletVaOnProvider(walletId: string, providerName: string | undefined): Promise<{ success: boolean; wallet_id: string; business?: string; account_number?: string; bank_code?: string; provider?: string; error?: string }> {
+  const walletRes = await query(
+    `SELECT w.*, b.name AS business_name FROM wallets w JOIN businesses b ON b.id = w.business_id WHERE w.id = $1`,
+    [walletId],
+  );
+  if (walletRes.rows.length === 0) return { success: false, wallet_id: walletId, error: "Wallet not found" };
+  const wallet = walletRes.rows[0];
+
+  const ownerRes = await query(
+    `SELECT id, bvn, nin, phone_number FROM users WHERE business_id = $1 AND role IN ('owner','admin') ORDER BY CASE WHEN role = 'owner' THEN 0 ELSE 1 END LIMIT 1`,
+    [wallet.business_id],
+  );
+  const owner = ownerRes.rows[0];
+  if (!owner?.bvn) return { success: false, wallet_id: walletId, business: wallet.business_name, error: "No owner/admin BVN on file" };
+
+  const { getProvider } = await import("../services/providers/factory");
+  const provider = getProvider(providerName || undefined);
+  const vaResponse: any = await provider.createBusinessVirtualAccount({
+    bvn: owner.bvn,
+    nin: owner.nin || "12345678901",
+    businessName: wallet.business_name,
+    customerIdentifier: `BIZ-${String(wallet.business_id).substring(0, 8)}`,
+    phoneNumber: owner.phone_number || "08000000000",
+    beneficiaryAccount: wallet.beneficiary_account || "0000000000",
+  } as any);
+
+  let vaNumber: string | null = null;
+  let bankCode = '058';
+  if (provider.name === 'flutterwave') {
+    if (vaResponse?.status === 'success' && vaResponse?.data?.account_number) {
+      vaNumber = String(vaResponse.data.account_number);
+      bankCode = vaResponse.data.bank_code || '058';
+    }
+  } else if (provider.name === 'monnify') {
+    if (vaResponse?.requestSuccessful) {
+      const accounts = vaResponse?.responseBody?.accounts;
+      vaNumber = accounts?.[0]?.accountNumber || null;
+      bankCode = accounts?.[0]?.bankCode || '058';
+    }
+  } else if (provider.name === 'squad') {
+    if (vaResponse?.success && vaResponse?.data) {
+      vaNumber = vaResponse.data.virtual_account_number;
+      bankCode = vaResponse.data.bank_code || '058';
+    }
+  }
+  if (!vaNumber) {
+    const errMsg = vaResponse?.responseMessage || vaResponse?.message || "Provider failed to recreate the virtual account";
+    return { success: false, wallet_id: walletId, business: wallet.business_name, error: errMsg };
+  }
+
+  await query(
+    `UPDATE wallets SET virtual_account_number = $1, bank_code = $2, account_name = $3, payment_provider = $4, updated_at = CURRENT_TIMESTAMP WHERE id = $5`,
+    [vaNumber, bankCode, wallet.business_name, provider.name, walletId],
+  );
+  const existingVa = await query(
+    `SELECT id FROM virtual_accounts WHERE wallet_id = $1 AND payment_provider = $2`,
+    [walletId, provider.name],
+  );
+  if (existingVa.rows.length > 0) {
+    await query(
+      `UPDATE virtual_accounts SET virtual_account_number = $1, bank_code = $2, account_name = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $4`,
+      [vaNumber, bankCode, wallet.business_name, existingVa.rows[0].id],
+    );
+  } else {
+    await query(
+      `INSERT INTO virtual_accounts (wallet_id, payment_provider, virtual_account_number, bank_code, account_name, customer_identifier, beneficiary_account, provider_metadata)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [walletId, provider.name, vaNumber, bankCode, wallet.business_name, `BIZ-${String(wallet.business_id).substring(0, 8)}`, wallet.beneficiary_account || "0000000000", JSON.stringify(vaResponse)],
+    );
+  }
+  return { success: true, wallet_id: walletId, business: wallet.business_name, account_number: vaNumber, bank_code: bankCode, provider: provider.name };
+}
+
+async function performVaRegenerateBulk(actorAdminId: string, p: any) {
+  const { getActiveProviderName } = await import("../services/providers/factory");
+  const activeProviderName = await getActiveProviderName().catch(() => null);
+  if (!activeProviderName) throw new Error("No active payment provider configured");
+
+  const walletIds = await resolveBulkRegenWallets(p);
+  if (walletIds.length === 0) throw new Error("No wallets matched the requested scope (all/businessId/userId/walletIds)");
+
+  const results: any[] = [];
+  for (const walletId of walletIds) {
+    try {
+      results.push(await regenerateWalletVaOnProvider(walletId, activeProviderName));
+    } catch (e: any) {
+      results.push({ wallet_id: walletId, success: false, error: e?.message || "Regeneration failed" });
+    }
+  }
+  const okCount = results.filter((r) => r.success).length;
+  return { provider: activeProviderName, requested: walletIds.length, succeeded: okCount, failed: results.length - okCount, results };
+}
+
+async function performVaDelete(actorAdminId: string, p: any) {
+  const vaParams: any[] = [];
+  let vaWhere = '1=1';
+  if (p.all) {
+    // Global wipe — only reachable via the approval flow (the /clear endpoint
+    // routes provider/all scopes through the approval queue).
+    console.warn(`[admin] EXECUTING GLOBAL virtual account wipe by approval (admin ${actorAdminId})`);
+  } else {
+    if (p.vaId) { vaParams.push(p.vaId); vaWhere += ` AND va.id = $${vaParams.length}`; }
+    if (p.walletId) { vaParams.push(p.walletId); vaWhere += ` AND va.wallet_id = $${vaParams.length}`; }
+    if (p.businessId) { vaParams.push(p.businessId); vaWhere += ` AND va.wallet_id IN (SELECT id FROM wallets WHERE business_id = $${vaParams.length})`; }
+    if (p.userId) {
+      vaParams.push(p.userId); const ui = vaParams.length;
+      vaWhere += ` AND va.wallet_id IN (SELECT id FROM wallets WHERE user_id = $${ui} OR business_id IN (SELECT business_id FROM users WHERE id = $${ui}))`;
+    }
+    if (p.provider && !p.all) { vaParams.push(p.provider); vaWhere += ` AND va.payment_provider = $${vaParams.length}`; }
+    if (vaParams.length === 0) throw new Error("Provide vaId, walletId, userId or businessId to delete");
+  }
+
+  const toDelete = await query(
+    `SELECT va.id, va.virtual_account_number, va.payment_provider, va.wallet_id
+     FROM virtual_accounts va WHERE ${vaWhere}`,
+    vaParams,
+  );
+  if (toDelete.rows.length === 0) throw new Error("No virtual accounts matched the requested scope");
+
+  const vaDel = await query(`DELETE FROM virtual_accounts va WHERE ${vaWhere} RETURNING va.id, va.payment_provider`, vaParams);
+
+  // Clear the legacy wallet mirror columns that pointed at the deleted VAs.
+  let clearedWallets = 0;
+  for (const row of toDelete.rows) {
+    const u = await query(
+      `UPDATE wallets SET virtual_account_number = NULL, bank_code = NULL, account_name = NULL,
+        customer_identifier = NULL, beneficiary_account = NULL, payment_provider = NULL, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1 AND virtual_account_number = $2`,
+      [row.wallet_id, row.virtual_account_number],
+    );
+    clearedWallets += u.rowCount ?? 0;
+  }
+
+  try {
+    await logAuditEvent({
+      action: "virtual_accounts_deleted",
+      entityType: "virtual_accounts",
+      entityId: toDelete.rows.map((r: any) => r.id).join(","),
+      newValues: { count: toDelete.rows.length, scope: p, approvedBy: actorAdminId },
+    });
+  } catch { /* audit is best-effort */ }
+
+  return { deleted: vaDel.rowCount ?? toDelete.rows.length, clearedWalletMirrors: clearedWallets, deletedIds: toDelete.rows.map((r: any) => r.id) };
+}
+
+async function executeApprovalPayload(actorAdminId: string, requestType: ApprovalType, payload: any): Promise<Record<string, unknown>> {
+  switch (requestType) {
+    case "ledger_adjustment": return performLedgerAdjustment(actorAdminId, payload);
+    case "user_wallet_adjust": return performUserWalletAdjust(actorAdminId, payload);
+    case "va_regenerate_bulk": return performVaRegenerateBulk(actorAdminId, payload);
+    case "va_delete": return performVaDelete(actorAdminId, payload);
+    default: throw new Error(`Unknown approval request type: ${requestType}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// ENDPOINTS — request creation (initiators), review (approvers), lists.
+// ---------------------------------------------------------------------------
+
+// Platform / revenue LEDGER ADJUSTMENT — now maker-checker gated. Validation
+// still fails fast here so bad requests never reach the review queue.
+protectedRouter.post("/ledger-adjustments", requirePermission("manage_finance"), async (req: AuthenticatedAdminRequest, res) => {
+  try {
+    const admin = req.admin;
+    if (!admin?.adminId) {
+      return res.status(401).json({ success: false, error: "Admin authentication required" });
+    }
+
+    const ledgerType = String(req.body?.ledgerType ?? "").toLowerCase() as LedgerType;
+    const direction = String(req.body?.direction ?? "").toLowerCase();
+    const currency = String(req.body?.currency ?? "NGN").toUpperCase().trim();
+    const amount = Number(req.body?.amount);
+    const narration = String(req.body?.narration ?? "").trim();
+    const allowNegative = req.body?.allowNegative === true;
+
+    if (ledgerType !== "platform" && ledgerType !== "revenue") {
+      return res.status(400).json({ success: false, error: "ledgerType must be 'platform' or 'revenue'" });
+    }
+    if (direction !== "credit" && direction !== "debit") {
+      return res.status(400).json({ success: false, error: "direction must be 'credit' or 'debit'" });
+    }
+    if (!/^[A-Z]{3}$/.test(currency)) {
+      return res.status(400).json({ success: false, error: "currency must be a 3-letter code (e.g. NGN)" });
+    }
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return res.status(400).json({ success: false, error: "amount must be a positive number" });
+    }
+    if (narration.length < 3) {
+      return res.status(400).json({ success: false, error: "narration is required (min 3 chars) — explain WHY the ledger is being adjusted" });
+    }
+    const balanceBefore = await readLedgerBalance(ledgerType, currency);
+    if (direction === "debit" && !allowNegative && balanceBefore < amount) {
+      return res.status(400).json({
+        success: false,
+        error: `Insufficient ${ledgerType} ledger balance: ${balanceBefore.toFixed(2)} ${currency} available, ${amount.toFixed(2)} ${currency} requested. Credit the ledger first or pass allowNegative to force an overdraw.`,
+      });
+    }
+
+    const request = await createApprovalRequest({
+      requestType: "ledger_adjustment",
+      summary: `${direction === "credit" ? "Credit" : "Debit"} ${amount.toFixed(2)} ${currency} on the ${ledgerType} ledger — ${narration}`,
+      payload: { ledgerType, direction, currency, amount, narration, allowNegative, __initiatedBy: admin.adminId },
+      req,
+    });
+
+    res.json({
+      success: true,
+      message: "Ledger adjustment submitted for approval — it will execute once a different admin approves it",
+      data: { approvalRequest: request, balanceBefore },
+    });
+  } catch (error: any) {
+    console.error("Ledger adjustment request error:", error);
+    res.status(500).json({ success: false, error: error.message || "Failed to submit ledger adjustment" });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// USER (customer) WALLET ADJUST — debit or credit a user's wallet when their
+// balance is inaccurate. Maker-checker gated like every other money movement.
+// Body: { userId | businessId, walletId, direction, amount, narration, allowNegative? }
+// ---------------------------------------------------------------------------
+protectedRouter.post("/wallet/user-adjust", requirePermission("manage_finance"), async (req: AuthenticatedAdminRequest, res) => {
+  try {
+    const admin = req.admin;
+    if (!admin?.adminId) {
+      return res.status(401).json({ success: false, error: "Admin authentication required" });
+    }
+
+    const userId = (req.body?.userId as string) || null;
+    const businessId = (req.body?.businessId as string) || null;
+    const walletId = (req.body?.walletId as string) || null;
+    const direction = String(req.body?.direction ?? "").toLowerCase();
+    const amount = Number(req.body?.amount);
+    const narration = String(req.body?.narration ?? "").trim();
+    const allowNegative = req.body?.allowNegative === true;
+
+    if (!userId && !businessId) {
+      return res.status(400).json({ success: false, error: "Select the user (or business) whose wallet is being adjusted" });
+    }
+    if (!walletId) {
+      return res.status(400).json({ success: false, error: "Select the wallet/ledger to adjust" });
+    }
+    if (direction !== "credit" && direction !== "debit") {
+      return res.status(400).json({ success: false, error: "direction must be 'credit' or 'debit'" });
+    }
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return res.status(400).json({ success: false, error: "amount must be a positive number" });
+    }
+    if (narration.length < 3) {
+      return res.status(400).json({ success: false, error: "narration is required (min 3 chars) — explain WHY the balance is being corrected" });
+    }
+
+    // Fail fast: wallet must exist and belong to the selected owner.
+    const walletRes = await query(`SELECT w.*, u.name AS user_name, u.email AS user_email, b.name AS business_name
+                                    FROM wallets w
+                                    LEFT JOIN users u ON u.id = w.user_id
+                                    LEFT JOIN businesses b ON b.id = w.business_id
+                                    WHERE w.id = $1 LIMIT 1`, [walletId]);
+    const wallet = walletRes.rows[0];
+    if (!wallet) {
+      return res.status(404).json({ success: false, error: "Wallet not found" });
+    }
+    if (userId && wallet.user_id && wallet.user_id !== userId) {
+      return res.status(400).json({ success: false, error: "The selected wallet does not belong to the selected user" });
+    }
+    if (businessId && wallet.business_id && wallet.business_id !== businessId) {
+      return res.status(400).json({ success: false, error: "The selected wallet does not belong to the selected business" });
+    }
+    const balance = Number(wallet.balance ?? 0);
+    if (direction === "debit" && !allowNegative && balance < amount) {
+      return res.status(400).json({ success: false, error: `Insufficient wallet balance: ${balance.toFixed(2)} ${wallet.currency} available, ${amount.toFixed(2)} requested.` });
+    }
+
+    const ownerLabel = wallet.user_email || wallet.business_name || walletId;
+    const request = await createApprovalRequest({
+      requestType: "user_wallet_adjust",
+      summary: `${direction === "credit" ? "Credit" : "Debit"} ${amount.toFixed(2)} ${wallet.currency || "NGN"} on ${ownerLabel}'s wallet (${balance.toFixed(2)} → ${(direction === "credit" ? balance + amount : balance - amount).toFixed(2)}) — ${narration}`,
+      payload: { userId, businessId, walletId, direction, amount, currency: wallet.currency || "NGN", narration, allowNegative, __initiatedBy: admin.adminId },
+      req,
+    });
+
+    res.json({
+      success: true,
+      message: "Balance adjustment submitted for approval — it will execute once a different admin approves it",
+      data: { approvalRequest: request, wallet: { id: wallet.id, currency: wallet.currency, balance } },
+    });
+  } catch (error: any) {
+    console.error("User wallet adjust request error:", error);
+    res.status(500).json({ success: false, error: error.message || "Failed to submit balance adjustment" });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// USER SEARCH (for the debit/credit dropdown + VA ownership picks) —
+// searches by email, phone or name; also returns the owner's wallets so the
+// admin can pick the exact ledger to adjust.
+// ---------------------------------------------------------------------------
+protectedRouter.get("/platform-users/search", requirePermission("manage_finance"), async (req: AuthenticatedAdminRequest, res) => {
+  try {
+    const q = String(req.query.q ?? "").trim();
+    if (q.length < 2) {
+      return res.json({ success: true, data: [] });
+    }
+    const like = `%${q}%`;
+    const rows = await query(
+      `SELECT u.id, u.name, u.email, u.phone_number, u.kyc_status,
+              b.id AS business_id, b.name AS business_name,
+              COALESCE((
+                SELECT json_agg(json_build_object('id', w.id, 'currency', w.currency, 'balance', w.balance, 'wallet_type', w.wallet_type) ORDER BY w.created_at)
+                FROM wallets w WHERE w.user_id = u.id OR w.business_id = b.id
+              ), '[]'::json) AS wallets
+       FROM users u
+       LEFT JOIN businesses b ON b.id = u.business_id
+       WHERE u.email ILIKE $1 OR u.name ILIKE $1 OR REPLACE(COALESCE(u.phone_number, ''), ' ', '') ILIKE REPLACE($1, ' ', '')
+       ORDER BY u.created_at DESC
+       LIMIT 20`,
+      [like],
+    );
+    res.json({ success: true, data: rows.rows });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message || "User search failed" });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// BULK VA REGENERATION — maker-checker gated. Regeneration always uses the
+// ACTIVE provider at execution time.
+// ---------------------------------------------------------------------------
+protectedRouter.post("/virtual-accounts/regenerate-bulk", requirePermission('manage_finance'), async (req: AuthenticatedAdminRequest, res) => {
+  try {
+    const { all, businessId, userId, walletIds } = req.body || {};
+    if (!all && !businessId && !userId && !(Array.isArray(walletIds) && walletIds.length > 0)) {
+      return res.status(400).json({ success: false, error: "Provide all=true, businessId, userId or walletIds[]" });
+    }
+
+    // Scope preview so the summary line is human-readable in the review queue.
+    const walletIdList = await resolveBulkRegenWallets({ all, businessId, userId, walletIds });
+    const request = await createApprovalRequest({
+      requestType: "va_regenerate_bulk",
+      summary: `Regenerate ${walletIdList.length} virtual account${walletIdList.length === 1 ? "" : "s"} on the ACTIVE provider${all ? " (every business wallet)" : ""}`,
+      payload: { all: !!all, businessId: businessId || null, userId: userId || null, walletIds: Array.isArray(walletIds) ? walletIds.map(String) : null, __initiatedBy: req.admin!.adminId },
+      req,
+    });
+
+    res.json({
+      success: true,
+      message: "Bulk regeneration submitted for approval — it will execute on the active provider once a different admin approves it",
+      data: { approvalRequest: request, walletCount: walletIdList.length },
+    });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message || "Failed to submit bulk regeneration" });
+  }
+});
+
+// DELETE a virtual account (single row by id) — maker-checker gated.
+protectedRouter.post("/virtual-accounts/:vaId/delete", requirePermission('manage_finance'), async (req: AuthenticatedAdminRequest, res) => {
+  try {
+    const vaRes = await query(
+      `SELECT va.id, va.virtual_account_number, va.payment_provider, va.bank_code, va.account_name,
+              w.id AS wallet_id, w.user_id, w.business_id, u.email AS user_email, b.name AS business_name
+       FROM virtual_accounts va
+       LEFT JOIN wallets w ON w.id = va.wallet_id
+       LEFT JOIN users u ON u.id = w.user_id
+       LEFT JOIN businesses b ON b.id = w.business_id
+       WHERE va.id = $1 LIMIT 1`,
+      [req.params.vaId],
+    );
+    const va = vaRes.rows[0];
+    if (!va) {
+      return res.status(404).json({ success: false, error: "Virtual account not found" });
+    }
+
+    const request = await createApprovalRequest({
+      requestType: "va_delete",
+      summary: `Delete virtual account ${va.virtual_account_number} (${va.payment_provider}${va.user_email ? `, ${va.user_email}` : va.business_name ? `, ${va.business_name}` : ""})`,
+      payload: { vaId: va.id, walletId: va.wallet_id, userId: va.user_id || null, businessId: va.business_id || null, provider: va.payment_provider, __initiatedBy: req.admin!.adminId },
+      req,
+    });
+
+    res.json({
+      success: true,
+      message: "Virtual account deletion submitted for approval — it will execute once a different admin approves it",
+      data: { approvalRequest: request },
+    });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message || "Failed to submit virtual account deletion" });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// VA DETAIL — full information for one virtual account: provider record,
+// owning wallet/user/business, wallet balance and the funding transactions
+// that landed on this account (where attributable via provider reference).
+// ---------------------------------------------------------------------------
+protectedRouter.get("/virtual-accounts/:vaId", requirePermission('manage_finance'), async (req: AuthenticatedAdminRequest, res) => {
+    try {
+        const vaRes = await query(
+            `SELECT va.*, w.balance AS wallet_balance, w.currency AS wallet_currency, w.wallet_type,
+                    w.user_id AS wallet_user_id, w.business_id AS wallet_business_id,
+                    u.name AS user_name, u.email AS user_email, u.phone_number AS user_phone,
+                    b.name AS business_name, b.id AS business_id
+             FROM virtual_accounts va
+             LEFT JOIN wallets w ON w.id = va.wallet_id
+             LEFT JOIN users u ON u.id = w.user_id
+             LEFT JOIN businesses b ON b.id = w.business_id
+             WHERE va.id = $1 LIMIT 1`,
+            [req.params.vaId],
+        );
+        const va = vaRes.rows[0];
+        if (!va) {
+            return res.status(404).json({ success: false, error: "Virtual account not found" });
+        }
+
+        // Funding history on this wallet (recent first) — the VA account number
+        // rides in provider metadata on funding transactions where available.
+        const txRes = await query(
+            `SELECT id, reference, amount, currency, status, type, transaction_type, description,
+                    payment_provider, created_at
+             FROM transactions
+             WHERE wallet_id = $1
+             ORDER BY created_at DESC
+             LIMIT 25`,
+            [va.wallet_id],
+        ).catch(() => ({ rows: [] as any[] }));
+
+        // Live provider health/config snapshot for this VA's provider.
+        const { getProviderConfigStatus } = await import("../services/providers/factory");
+        const providerStatus = (getProviderConfigStatus() as any)[va.payment_provider] || null;
+
+        res.json({
+            success: true,
+            data: {
+                virtualAccount: va,
+                providerStatus,
+                recentTransactions: txRes.rows,
+            },
+        });
+    } catch (error: any) {
+        res.status(500).json({ success: false, error: error.message || "Failed to fetch virtual account" });
+    }
+});
+
+// ---------------------------------------------------------------------------
+// APPROVAL QUEUE — list / approve / reject / cancel.
+// ---------------------------------------------------------------------------
+
+protectedRouter.get("/approval-requests", requirePermission("manage_finance"), async (req: AuthenticatedAdminRequest, res) => {
+  try {
+    await ensureApprovalSchema();
+    const page = Math.max(parseInt(req.query.page as string) || 1, 1);
+    const limit = Math.min(parseInt(req.query.limit as string) || 20, 100);
+    const offset = (page - 1) * limit;
+
+    const filters: string[] = [];
+    const params: any[] = [];
+    const addFilter = (clause: string, ...values: any[]) => {
+      for (const value of values) { params.push(value); clause = clause.replace("?", `$${params.length}`); }
+      filters.push(clause);
+    };
+
+    const status = String(req.query.status ?? "").toLowerCase();
+    if (["pending", "approved", "rejected", "executed", "failed", "cancelled"].includes(status)) addFilter(`status = ?`, status);
+    const type = String(req.query.type ?? "").toLowerCase();
+    if (["ledger_adjustment", "user_wallet_adjust", "va_regenerate_bulk", "va_delete"].includes(type)) addFilter(`request_type = ?`, type);
+    if (req.query.initiatedBy) addFilter(`initiated_by = ?`, String(req.query.initiatedBy));
+    if (req.query.from) addFilter(`created_at >= ?`, new Date(String(req.query.from)));
+    if (req.query.to) addFilter(`created_at <= ?`, new Date(String(req.query.to)));
+    if (req.query.q) {
+      const q = `%${String(req.query.q).trim()}%`;
+      addFilter(`(summary ILIKE ? OR initiated_by_email ILIKE ? OR approver_email ILIKE ?)`, q, q, q);
+    }
+    const where = filters.length ? `WHERE ${filters.join(" AND ")}` : "";
+
+    const countRes = await query(`SELECT COUNT(*)::int AS total FROM admin_approval_requests ${where}`, params);
+    const total = countRes.rows[0]?.total ?? 0;
+    const rows = await query(
+      `SELECT * FROM admin_approval_requests ${where}
+        ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC
+        LIMIT ${limit} OFFSET ${offset}`,
+      params,
+    );
+    const counts = await query(`SELECT status, COUNT(*)::int AS count FROM admin_approval_requests GROUP BY status`);
+
+    res.json({
+      success: true,
+      data: rows.rows,
+      total,
+      page,
+      limit,
+      counts: Object.fromEntries(counts.rows.map((r: any) => [r.status, r.count])),
+    });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message || "Failed to fetch approval requests" });
+  }
+});
+
+protectedRouter.post("/approval-requests/:id/approve", requirePermission("manage_finance"), async (req: AuthenticatedAdminRequest, res) => {
+  try {
+    await ensureApprovalSchema();
+    const admin = req.admin!;
+    const note = String(req.body?.note ?? "").trim();
+
+    // Atomic claim: only a PENDING request can transition to approved, so a
+    // double-click / parallel approver cannot execute twice.
+    const claim = await query(
+      `UPDATE admin_approval_requests
+         SET status = 'approved', approver_id = $2, approver_email = $3, approver_name = $4,
+             decision_note = $5, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1 AND status = 'pending'
+       RETURNING *`,
+      [req.params.id, admin.adminId, (await adminIdentity(admin.adminId)).email, (await adminIdentity(admin.adminId)).name, note || null],
+    );
+    const request = claim.rows[0];
+    if (!request) {
+      const existing = await query(`SELECT * FROM admin_approval_requests WHERE id = $1`, [req.params.id]);
+      if (existing.rows.length === 0) return res.status(404).json({ success: false, error: "Approval request not found" });
+      if (existing.rows[0].initiated_by === admin.adminId) {
+        return res.status(403).json({ success: false, error: "You initiated this request — a different admin must approve it" });
+      }
+      return res.status(409).json({ success: false, error: `Request is already ${existing.rows[0].status}` });
+    }
+    if (request.initiated_by === admin.adminId) {
+      // Roll the claim back — the initiator must never be the approver.
+      await query(
+        `UPDATE admin_approval_requests SET status = 'pending', approver_id = NULL, approver_email = NULL, approver_name = NULL, decision_note = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+        [request.id],
+      );
+      return res.status(403).json({ success: false, error: "You initiated this request — a different admin must approve it" });
+    }
+
+    // EXECUTE the exact payload that was initiated.
+    try {
+      const result = await executeApprovalPayload(admin.adminId, request.request_type as ApprovalType, request.payload);
+      const done = await query(
+        `UPDATE admin_approval_requests SET status = 'executed', result = $2::jsonb, executed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $1 RETURNING *`,
+        [request.id, JSON.stringify(result)],
+      );
+      try {
+        await logAuditEvent({
+          action: "approval_request_executed",
+          entityType: "admin_approval_requests",
+          entityId: request.id,
+          newValues: { type: request.request_type, result },
+        });
+      } catch { /* best-effort */ }
+      return res.json({ success: true, message: "Approved and executed", data: done.rows[0] });
+    } catch (execError: any) {
+      console.error("Approval execution failed:", execError);
+      const failed = await query(
+        `UPDATE admin_approval_requests SET status = 'failed', result = $2::jsonb, updated_at = CURRENT_TIMESTAMP WHERE id = $1 RETURNING *`,
+        [request.id, JSON.stringify({ error: execError?.message || "Execution failed" })],
+      );
+      return res.status(500).json({ success: false, error: `Approval recorded but execution failed: ${execError?.message || "unknown error"}`, data: failed.rows[0] });
+    }
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message || "Failed to approve request" });
+  }
+});
+
+protectedRouter.post("/approval-requests/:id/reject", requirePermission("manage_finance"), async (req: AuthenticatedAdminRequest, res) => {
+  try {
+    await ensureApprovalSchema();
+    const admin = req.admin!;
+    const reason = String(req.body?.reason ?? "").trim();
+    if (reason.length < 3) {
+      return res.status(400).json({ success: false, error: "A rejection reason is required (min 3 chars)" });
+    }
+    const identity = await adminIdentity(admin.adminId);
+    const claim = await query(
+      `UPDATE admin_approval_requests
+         SET status = 'rejected', approver_id = $2, approver_email = $3, approver_name = $4,
+             decision_note = $5, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1 AND status = 'pending'
+       RETURNING *`,
+      [req.params.id, admin.adminId, identity.email, identity.name, reason],
+    );
+    const request = claim.rows[0];
+    if (!request) {
+      const existing = await query(`SELECT * FROM admin_approval_requests WHERE id = $1`, [req.params.id]);
+      if (existing.rows.length === 0) return res.status(404).json({ success: false, error: "Approval request not found" });
+      if (existing.rows[0].initiated_by === admin.adminId) {
+        return res.status(403).json({ success: false, error: "You initiated this request — a different admin must review it" });
+      }
+      return res.status(409).json({ success: false, error: `Request is already ${existing.rows[0].status}` });
+    }
+    if (request.initiated_by === admin.adminId) {
+      await query(
+        `UPDATE admin_approval_requests SET status = 'pending', approver_id = NULL, approver_email = NULL, approver_name = NULL, decision_note = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+        [request.id],
+      );
+      return res.status(403).json({ success: false, error: "You initiated this request — a different admin must review it" });
+    }
+    try {
+      await logAuditEvent({ action: "approval_request_rejected", entityType: "admin_approval_requests", entityId: request.id, newValues: { type: request.request_type, reason } });
+    } catch { /* best-effort */ }
+    res.json({ success: true, message: "Request rejected", data: request });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message || "Failed to reject request" });
+  }
+});
+
+protectedRouter.post("/approval-requests/:id/cancel", requirePermission("manage_finance"), async (req: AuthenticatedAdminRequest, res) => {
+  try {
+    await ensureApprovalSchema();
+    const admin = req.admin!;
+    const claim = await query(
+      `UPDATE admin_approval_requests SET status = 'cancelled', updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1 AND status = 'pending' AND initiated_by = $2 RETURNING *`,
+      [req.params.id, admin.adminId],
+    );
+    if (claim.rows.length === 0) {
+      return res.status(409).json({ success: false, error: "Only your own pending requests can be cancelled" });
+    }
+    res.json({ success: true, message: "Request cancelled", data: claim.rows[0] });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message || "Failed to cancel request" });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// PRESTMIT ACCOUNT PIN — dashboard-managed override for the historically
+// stale/duplicated .env value (owner: the PIN is 1998). GET returns a masked
+// view; PUT rotates it (immediately effective, cache invalidated).
+// ---------------------------------------------------------------------------
+protectedRouter.get("/settings/prestmit-pin", requirePermission("manage_finance"), async (req: AuthenticatedAdminRequest, res) => {
+  try {
+    const { getPrestmitAccountPin } = await import("../services/prestmit");
+    const pin = await getPrestmitAccountPin();
+    const dbRes = await query(`SELECT value, updated_at FROM system_settings WHERE key = 'prestmit_account_pin' LIMIT 1`);
+    res.json({
+      success: true,
+      data: {
+        configured: pin.length > 0,
+        masked: pin ? `${"•".repeat(Math.max(pin.length - 2, 0))}${pin.slice(-2)}` : null,
+        source: dbRes.rows.length > 0 ? "database (admin-managed)" : (process.env.PRESTMIT_ACCOUNT_PIN ? "environment" : "not set"),
+        updatedAt: dbRes.rows[0]?.updated_at ?? null,
+      },
+    });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message || "Failed to read Prestmit PIN status" });
+  }
+});
+
+protectedRouter.put("/settings/prestmit-pin", requirePermission("manage_finance"), async (req: AuthenticatedAdminRequest, res) => {
+  try {
+    const pin = String(req.body?.pin ?? "").trim();
+    if (!/^\d{4}$/.test(pin)) {
+      return res.status(400).json({ success: false, error: "PIN must be exactly 4 digits" });
+    }
+    await query(
+      `INSERT INTO system_settings (key, value, description)
+       VALUES ('prestmit_account_pin', $1, 'Prestmit partner account operations PIN (admin-managed override for the deploy .env)')
+       ON CONFLICT (key) DO UPDATE SET value = $1, updated_at = CURRENT_TIMESTAMP`,
+      [pin],
+    );
+    const { invalidateAccountPinCache } = await import("../services/prestmit");
+    invalidateAccountPinCache();
+    try {
+      await logAuditEvent({ action: "prestmit_pin_rotated", entityType: "system_settings", entityId: "prestmit_account_pin", newValues: { masked: `••••${pin.slice(-2)}` } });
+    } catch { /* best-effort */ }
+    res.json({ success: true, message: "Prestmit account PIN updated — active immediately" });
+  } catch (error: any) {
+    res.status(500).json({ success: false, error: error.message || "Failed to update Prestmit PIN" });
+  }
+});
+
+// ===========================================================================
+// END MAKER-CHECKER SECTION
+// ===========================================================================
 
 export default router;

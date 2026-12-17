@@ -1157,7 +1157,12 @@ router.post("/business/create", authenticateToken, checkKycStatus, async (req: A
             }
         }
 
-        const provider = getProvider();
+        // Admin-managed ACTIVE provider (system_settings) — the old no-arg
+        // getProvider() ignored the admin dashboard toggle and fell back to
+        // DEFAULT_PAYMENT_PROVIDER (Monnify), which is exactly why freshly
+        // generated business VAs landed on Monnify while Flutterwave was set
+        // active. resolveProvider() is async (DB read) on purpose.
+        const provider = await resolveProvider();
         
         // Prepare provider payload
         const vaData = {
@@ -1277,7 +1282,9 @@ router.post("/business/regenerate-va", authenticateToken, checkKycStatus, requir
         }
         const wallet = walletRes.rows[0];
 
-        const provider = getProvider();
+        // Same fix as /business/create: regenerate MUST honour the
+        // admin-managed active provider, not the env default.
+        const provider = await resolveProvider();
         const vaData = {
             bvn: user.bvn,
             nin: user.nin || "12345678901",

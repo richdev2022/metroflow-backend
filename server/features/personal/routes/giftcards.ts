@@ -170,7 +170,7 @@ router.get("/status", authenticateToken, async (_req: AuthenticatedRequest, res)
         sandbox: prestmit.isPrestmitSandbox(),
         key_kind: prestmit.prestmitKeyKind(),
         provider_host: prestmit.prestmitBaseUrl(),
-        pin_configured: !!process.env.PRESTMIT_ACCOUNT_PIN,
+        pin_configured: await prestmit.prestmitPinConfigured(),
       },
       sogo: sogo.sandboxInfo(),
       routing: await getRoutingConfig(),
@@ -1355,7 +1355,9 @@ router.post("/buy", authenticateToken, requirePersonalKyc(), checkSubscriptionSt
         }
 
         if (attempt === "prestmit") {
-          const accountPin = process.env.PRESTMIT_ACCOUNT_PIN || "";
+          // Admin-managed DB setting wins over the (historically stale) .env
+          // value — see services/prestmit.ts getPrestmitAccountPin().
+          const accountPin = await prestmit.getPrestmitAccountPin();
           if (!accountPin) {
             lastError = new Error("PRESTMIT_PIN_MISSING");
             continue; // try the next configured provider instead of failing outright

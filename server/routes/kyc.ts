@@ -8,7 +8,7 @@ import { sendWhatsApp } from "../services/whatsapp";
 import { sendEmail, generateKYCOtpEmailHtml, emailLogoHeader } from "../services/email";
 import { createWallet } from "../services/wallet";
 import { createVirtualAccount } from "../services/squad";
-import { getProvider } from "../services/providers/factory";
+import { resolveProvider } from "../services/providers/factory";
 import crypto from "crypto";
 import { upload } from "../middleware/upload";
 
@@ -346,7 +346,11 @@ router.post("/verify-otp", authenticateToken, async (req: AuthenticatedRequest, 
         const walletRes = await query(`SELECT id FROM wallets WHERE user_id = $1`, [userId]);
         if (walletRes.rows.length !== 0) {
             const walletId = walletRes.rows[0].id;
-            const provider = getProvider();
+            // Admin-managed ACTIVE payment provider (system_settings) — NOT the
+            // env default. The old no-arg getProvider() silently created every
+            // KYC-triggered personal VA on DEFAULT_PAYMENT_PROVIDER (Monnify)
+            // even when Flutterwave was set active in the admin dashboard.
+            const provider = await resolveProvider();
             
             // Check if VA already exists for this provider
             const vaCheck = await query(
@@ -389,6 +393,15 @@ router.post("/verify-otp", authenticateToken, async (req: AuthenticatedRequest, 
                         if (provider.name === 'squad') {
                             isSuccess = vaResponse.success;
                             vaNumber = vaResponse.data.virtual_account_number;
+                        } else if (provider.name === 'flutterwave') {
+                            // Flutterwave envelope: { status:'success', data:{ account_number, bank_code } }
+                            if (vaResponse?.status === 'success' && !!vaResponse?.data?.account_number) {
+                                isSuccess = true;
+                                vaNumber = String(vaResponse.data.account_number);
+                                if (vaResponse.data.bank_code && /^[A-Z0-9]{3,10}$/i.test(vaResponse.data.bank_code)) {
+                                    bankCode = vaResponse.data.bank_code;
+                                }
+                            }
                         } else if (provider.name === 'monnify') {
                             isSuccess = vaResponse.requestSuccessful;
                             const accounts = vaResponse.responseBody?.accounts;

@@ -76,6 +76,48 @@ function currentApiSecret(): string {
 }
 
 /**
+ * Partner ACCOUNT PIN (4-digit Prestmit account operations PIN, e.g. buy
+ * trades / withdrawals). Resolved with this precedence:
+ *   1. system_settings key 'prestmit_account_pin' — admin-managed, rotatable
+ *      from the dashboard WITHOUT an SSH round-trip to the server .env (the
+ *      deploy .env has historically shipped a STALE PIN and duplicated env
+ *      lines, so the DB value is the operational source of truth).
+ *   2. process.env.PRESTMIT_ACCOUNT_PIN — legacy fallback.
+ * Cached 60s so hot paths don't hit the DB on every trade.
+ */
+let accountPinCache: { value: string; fetchedAt: number } | null = null;
+const ACCOUNT_PIN_CACHE_TTL_MS = 60_000;
+
+export async function getPrestmitAccountPin(): Promise<string> {
+  const now = Date.now();
+  if (accountPinCache && now - accountPinCache.fetchedAt < ACCOUNT_PIN_CACHE_TTL_MS) {
+    return accountPinCache.value;
+  }
+  let pin = "";
+  try {
+    const { query } = await import("../db");
+    const r = await query(`SELECT value FROM system_settings WHERE key = 'prestmit_account_pin' LIMIT 1`);
+    const raw = r.rows[0]?.value;
+    if (typeof raw === "string" && raw.trim()) pin = raw.trim();
+    else if (raw != null && typeof raw !== "object") pin = String(raw).trim();
+  } catch {
+    // system_settings may not exist yet on fresh deploys — fall through to env.
+  }
+  if (!pin) pin = (process.env.PRESTMIT_ACCOUNT_PIN || "").trim();
+  accountPinCache = { value: pin, fetchedAt: now };
+  return pin;
+}
+
+/** Clears the cached account PIN (call after admin rotates it). */
+export function invalidateAccountPinCache(): void {
+  accountPinCache = null;
+}
+
+export async function prestmitPinConfigured(): Promise<boolean> {
+  return (await getPrestmitAccountPin()).length > 0;
+}
+
+/**
  * "sandbox" | "live" | "unknown" — inferred from the API key prefix.
  * Prestmit enforces key/env pairing (a key_dev_ key is rejected by the live
  * host with 401 "Unauthenticated." and vice versa), so the prefix is the

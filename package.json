@@ -15,7 +15,8 @@
     "test": "vitest --run",
     "test:bitnob-sandbox": "tsx scripts/bitnob-sandbox-e2e.ts",
     "format.fix": "prettier --write .",
-    "typecheck": "tsc"
+    "typecheck": "tsc",
+    "test:prestmit-sandbox": "tsx scripts/prestmit-sandbox-e2e.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1079.0",

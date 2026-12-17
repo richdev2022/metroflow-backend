@@ -42,7 +42,9 @@ import FormData from "form-data";
  *   GET  /wallet/fiat/details?wallet=NAIRA|CEDIS
  *   GET  /wallet/fiat/withdrawal-history?page=&wallet=
  *   GET  /wallet/fiat/withdrawal-history/{id}/receipt
- *   POST /wallet/fiat/withdrawal                (create withdrawal)
+ *   POST /wallet/fiat/create-withdrawal    (create withdrawal — bankAccountId,
+ *                                          amount min ₦1000, currentAccountPIN,
+ *                                          2fa_code "000000" when no 2FA, wallet)
  *   GET  /lookup/nigerian-banks
  *   GET  /lookup/ghanian-banks[?type=]
  *   POST /bank-accounts/naira/create
@@ -205,7 +207,7 @@ export async function prestmitPost<T = any>(path: string, body: Record<string, a
 /** Signed DELETE. */
 export async function prestmitDelete<T = any>(path: string): Promise<T> {
   const res = await client().delete(path, {
-    headers: { "API-Hash": apiHash(`${API_KEY}:{}`) },
+    headers: { "API-Hash": apiHash(`${currentApiKey()}:{}`) },
   });
   return res?.data;
 }
@@ -280,7 +282,7 @@ export async function withdrawalReceipt(id: number | string): Promise<any> {
 }
 
 export async function createWithdrawal(payload: Record<string, any>): Promise<any> {
-  return prestmitPost("/wallet/fiat/withdrawal", payload);
+  return prestmitPost("/wallet/fiat/create-withdrawal", payload);
 }
 
 // ---------------------------------------------------------------------------

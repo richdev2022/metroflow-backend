@@ -168,8 +168,24 @@ await step("E5 GET buy/history (our order visible)", async () => {
 });
 await step("E6 GET fetch-codes", async () => {
   assert(buyRef, "no buy reference");
-  const codes = await prestmit.fetchCardCodes(buyRef);
-  return `status=${codes?.status || "n/a"} codes=${Array.isArray(codes?.codes) ? codes.codes.length : 0}`;
+  // Sandbox fulfillment is ASYNC: the order sits PENDING (or PROCESSING)
+  // for a while and fetch-codes 404s until the trade completes. Poll up to
+  // 60s before giving up.
+  let codes: any = null;
+  let lastErr = "";
+  for (let i = 0; i < 20; i++) {
+    try {
+      codes = await prestmit.fetchCardCodes(buyRef);
+      if (codes) break;
+    } catch (e: any) {
+      lastErr = errText(e);
+      // NOTE: codes can lag the status flip to COMPLETED by a few seconds,
+      // so do NOT give up early on COMPLETED — keep polling the full window.
+      await sleep(3000);
+    }
+  }
+  assert(codes, `codes unavailable after polling (${lastErr.slice(0, 120)})`);
+  return `status=${codes?.status || "n/a"} codes=${Array.isArray(codes?.codes) ? codes.codes.length : (Array.isArray(codes) ? codes.length : 0)}`;
 });
 
 // ─── F. bank account + withdrawal ────────────────────────────────────────────
@@ -218,13 +234,37 @@ await step("F4 POST create-withdrawal ₦1000", async () => {
     if (/wrong pin|frozen|pin/i.test(t)) {
       return `SKIP:PRESTMIT_ACCOUNT_PIN is wrong (${t.slice(0, 120)}). Reset the PIN in the Prestmit console and re-run — no further attempts will be made.`;
     }
+    // Provider-side rate limit: one withdrawal per minute per account.
+    // Back-office re-runs (or back-to-back suite runs) hit this — wait out
+    // the window and retry ONCE with a fresh unique identifier.
+    if (/once in 1 minute|try again after 1 minute/i.test(t)) {
+      console.log("   … withdrawal rate-limited, waiting 70s and retrying once");
+      await sleep(70_000);
+      const retryUid = `${wdUid}-r`;
+      const res = await prestmit.createWithdrawal({
+        bankAccountId: Number(bankAccountId),
+        amount: 1000,
+        currentAccountPIN: Number(process.env.PRESTMIT_ACCOUNT_PIN || 0),
+        "2fa_code": "000000",
+        wallet: "NAIRA",
+        uniqueIdentifier: retryUid,
+        userNarration: "Metricorex sandbox e2e withdrawal",
+      });
+      assert(res?.success !== false, res?.details || res?.message || "withdrawal rejected");
+      return `reference=${res?.data?.reference || res?.reference || "n/a"} (after rate-limit wait)`;
+    }
     throw e;
   }
 });
 await step("F5 GET withdrawal-history (our withdrawal visible)", async () => {
   const h = await prestmit.withdrawalHistory(1, "NAIRA");
   const rows = Array.isArray(h) ? h : (h?.data || []);
-  const found = rows.some((r: any) => r?.uniqueIdentifier === wdUid || r?.amount === 1000);
+  // Partner-API withdrawals surface with partnersApiIdentifier (NOT
+  // uniqueIdentifier — that field only exists on some shapes).
+  const found = rows.some((r: any) =>
+    String(r?.partnersApiIdentifier || "").startsWith(wdUid)
+    || String(r?.uniqueIdentifier || "").startsWith(wdUid)
+    || Number(r?.amount) === 1000);
   assert(found, "withdrawal not found in history");
   return `${rows.length} withdrawal(s) on record`;
 });

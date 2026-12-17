@@ -237,3 +237,40 @@ describe("provider health probes", () => {
     expect(health.prestmit.sell.misses).toBe(0);
   });
 });
+
+describe("noteProviderOutcome — real-traffic health recording", () => {
+  it("a failed lookup accumulates misses and a success resets them", async () => {
+    const { noteProviderOutcome } = await import("../features/personal/giftcard-routing");
+    await noteProviderOutcome("prestmit", "sell", false, "This service is not currently available via the Partner API. (service_unavailable)");
+    let health = await getProviderHealth();
+    expect(health.prestmit.sell.ok).toBe(false);
+    expect(health.prestmit.sell.misses).toBe(1);
+    expect(health.prestmit.sell.error).toContain("service_unavailable");
+
+    await noteProviderOutcome("prestmit", "sell", false, "still down");
+    health = await getProviderHealth();
+    expect(health.prestmit.sell.misses).toBe(2);
+
+    await noteProviderOutcome("prestmit", "sell", true);
+    health = await getProviderHealth();
+    expect(health.prestmit.sell.ok).toBe(true);
+    expect(health.prestmit.sell.misses).toBe(0);
+    expect(health.prestmit.sell.error).toBeNull();
+
+    const written = lastSettingWrite();
+    expect(written?.key).toBe("giftcard_provider_health");
+  });
+
+  it("two consecutive real failures flip manual-mode sell routing to the other provider", async () => {
+    const { noteProviderOutcome, updateRoutingConfig } = await import("../features/personal/giftcard-routing");
+    await updateRoutingConfig({ sell: { mode: "manual", manual_provider: "prestmit" } });
+    await noteProviderOutcome("prestmit", "sell", false, "down 1");
+    await noteProviderOutcome("prestmit", "sell", false, "down 2");
+
+    // A sogo-owned card (slug id): manual prestmit is unhealthy → the engine
+    // must fail over to sogo (the healthy configured alternative).
+    const route = await resolveSellRoute({ ownerProvider: "sogo", productId: "amazon-us", country: "US", form: "ecode" });
+    expect(route.provider).toBe("sogo");
+    expect(route.reason).toContain("unhealthy");
+  });
+});

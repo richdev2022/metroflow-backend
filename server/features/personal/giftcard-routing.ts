@@ -208,6 +208,41 @@ function isHealthy(health: ProviderHealth, provider: GiftcardProviderId, directi
   return entry.ok || entry.misses < UNHEALTHY_AFTER_MISSES;
 }
 
+/**
+ * Record a live success/failure observed on a REAL request path (not a
+ * scheduled probe) into the persisted health table. This is what makes
+ * manual-mode failover + the admin health surface react to actual traffic:
+ * two consecutive real failures flip the provider unhealthy, one success
+ * resets it. Best-effort — never throws into the request path.
+ */
+export async function noteProviderOutcome(
+  provider: GiftcardProviderId,
+  direction: GiftcardDirection,
+  ok: boolean,
+  error?: string,
+  latencyMs?: number,
+): Promise<void> {
+  if (provider === "simulator") return;
+  try {
+    const prev = await getProviderHealth();
+    const entry = prev?.[provider]?.[direction] || { ok: true, checked_at: null, latency_ms: null, error: null, misses: 0 };
+    const nextEntry: ProviderHealthEntry = ok
+      ? { ok: true, checked_at: new Date().toISOString(), latency_ms: latencyMs ?? null, error: null, misses: 0 }
+      : { ok: false, checked_at: new Date().toISOString(), latency_ms: latencyMs ?? null, error: String(error || "failed").slice(0, 300), misses: (entry.misses || 0) + 1 };
+    const next: ProviderHealth = {
+      ...prev,
+      [provider]: { ...prev[provider], [direction]: nextEntry },
+    } as ProviderHealth;
+    await query(
+      `INSERT INTO system_settings (key, value, description, updated_at)
+       VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
+       ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = CURRENT_TIMESTAMP`,
+      [HEALTH_KEY, JSON.stringify(next), "Gift card provider health — latest probe result per provider/direction"],
+    );
+    healthCache = { value: next, at: Date.now() };
+  } catch { /* health notes must never break the request they observe */ }
+}
+
 // ---------------------------------------------------------------------------
 // Rate tables — for "best rate wins" resolution
 // ---------------------------------------------------------------------------

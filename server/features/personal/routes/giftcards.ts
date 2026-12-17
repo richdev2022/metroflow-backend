@@ -16,6 +16,8 @@ import {
   quoteBuyOn,
   getSellRateTable,
   getRoutingConfig,
+  getProviderHealth,
+  noteProviderOutcome,
 } from "../giftcard-routing";
 import { upload } from "../../../middleware/upload";
 import { createNotification } from "../../../services/notifications";
@@ -172,6 +174,10 @@ router.get("/status", authenticateToken, async (_req: AuthenticatedRequest, res)
       },
       sogo: sogo.sandboxInfo(),
       routing: await getRoutingConfig(),
+      // Live health (real traffic + probes) — the clients badge which
+      // provider actually served the catalog and the admin console shows
+      // misses per provider/direction.
+      health: await getProviderHealth(),
     },
   });
 });
@@ -180,12 +186,68 @@ router.get("/status", authenticateToken, async (_req: AuthenticatedRequest, res)
 // SELL — catalogue + lookups
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// PROVIDER FAILOVER FOR CATALOG/LOOKUP READS — the "auto routing" contract.
+// The active provider is tried FIRST; when its API cannot serve the read
+// (e.g. Prestmit answers "This service is not currently available via the
+// Partner API (service_unavailable)" for the sell rate-calculator), the
+// remaining configured provider is tried before the client ever sees a 502.
+// Every attempt is recorded into the persisted provider-health table so the
+// admin surface + manual-mode failover react to real traffic.
+// ---------------------------------------------------------------------------
+type RealProvider = "sogo" | "prestmit";
+
+function isRealProviderConfigured(p: RealProvider): boolean {
+  return p === "sogo" ? sogo.isSogoConfigured() : prestmit.isPrestmitConfigured();
+}
+
+/** Providers to try for a catalog/lookup read, in order: the active provider
+ * first, then every other CONFIGURED real provider. */
+async function lookupChain(direction: "buy" | "sell"): Promise<RealProvider[]> {
+  const active = await activeGiftcardProvider();
+  const chain: RealProvider[] = [];
+  if (active === "sogo" || active === "prestmit") chain.push(active);
+  const other: RealProvider = active === "sogo" ? "prestmit" : "sogo";
+  if (isRealProviderConfigured(other) && !chain.includes(other)) chain.push(other);
+  // Probe order refinement: a provider that failed 2+ consecutive real calls
+  // for this direction moves to the BACK of the chain (still tried last —
+  // never silently dropped, because health may be stale).
+  const health = await getProviderHealth();
+  const missCount = (p: RealProvider) => health?.[p]?.[direction]?.misses || 0;
+  return chain.sort((a, b) => missCount(a) - missCount(b));
+}
+
+async function noteLookup(provider: RealProvider, direction: "buy" | "sell", ok: boolean, error?: string, latencyMs?: number): Promise<void> {
+  try { await noteProviderOutcome(provider, direction, ok, error, latencyMs); } catch { /* best effort */ }
+}
+
+const COUNTRY_NAME_TO_ISO: Record<string, string> = {
+  NIGERIA: "NG", GHANA: "GH", "UNITED STATES": "US", USA: "US", "US": "US",
+  "UNITED KINGDOM": "GB", UK: "GB", CANADA: "CA", AUSTRALIA: "AU",
+  EUROPE: "EU", "EUROPEAN UNION": "EU", GERMANY: "DE", FRANCE: "FR",
+  ITALY: "IT", SPAIN: "ES", NETHERLANDS: "NL", IRELAND: "IE", MEXICO: "MX",
+  BRAZIL: "BR", INDIA: "IN", "SOUTH AFRICA": "ZA", KENYA: "KE", JAPAN: "JP",
+  CHINA: "CN", "UNITED ARAB EMIRATES": "AE", UAE: "AE", "SAUDI ARABIA": "SA",
+  TURKEY: "TR", SWEDEN: "SE", NORWAY: "NO", DENMARK: "DK", POLAND: "PL",
+  BELGIUM: "BE", AUSTRIA: "AT", SWITZERLAND: "CH", "NEW ZEALAND": "NZ",
+};
+
+/** Best-effort ISO-2 code from either a code ("US") or a display name. */
+function toCountryCode(raw: unknown): string | null {
+  const v = String(raw ?? "").trim();
+  if (!v) return null;
+  if (/^[A-Z]{2}$/.test(v.toUpperCase())) return v.toUpperCase();
+  return COUNTRY_NAME_TO_ISO[v.toUpperCase()] || null;
+}
+
 /**
- * Normalize the Sogo sell catalog (brands) into the unified giftcard entry
- * shape: { id, provider, name, image, country_code, currency, card_types,
- * sub_types, min_amount, max_amount, rate_ngn (ecode NGN rate), form }.
- * Country entries have been observed in several shapes ({code,label,currency},
- * {country_code,country_name,currency}, plain strings) — handle them all.
+ * UNIFIED sell-catalog entry shape — BOTH providers normalize into this exact
+ * shape so the web + mobile clients can render either provider's catalog with
+ * zero branching. Legacy field aliases (`rate`, `minimum`, `category_name`,
+ * `currency`) ride along so the older mobile field reads keep working:
+ *   { id, provider, name, category_name, image, country_code, country_label,
+ *     currency, countries[], card_types[], sub_types[], min_amount,
+ *     max_amount, rate_ngn, rate, minimum, form, terms }
  */
 function normalizeSogoSellEntry(entry: any): any {
   const rawCountries = Array.isArray(entry.countries) ? entry.countries : [];
@@ -213,6 +275,7 @@ function normalizeSogoSellEntry(entry: any): any {
     id: String(entry.slug || ""),
     provider: "sogo",
     name: String(entry.name || entry.slug || "Gift card"),
+    category_name: "Gift card",
     image: entry.logo_url || null,
     country_code: first.code || null,
     country_label: first.label || null,
@@ -223,62 +286,102 @@ function normalizeSogoSellEntry(entry: any): any {
     min_amount: entry.min_amount != null ? Number(entry.min_amount) : null,
     max_amount: entry.max_amount != null ? Number(entry.max_amount) : null,
     rate_ngn: rateNgn,
+    // Legacy aliases — the mobile client reads `rate` / `minimum` and the
+    // web fallback chain reads `rate`; keep every read path alive.
+    rate: rateNgn,
+    minimum: entry.min_amount != null ? Number(entry.min_amount) : null,
     form: "code",
     terms: entry.redeem_instruction?.concise || null,
   };
 }
 
+/** Prestmit sellable rows → the SAME unified shape (aliases included). */
+function normalizePrestmitSellEntry(s: any, categoryName?: string | null): any {
+  const code = toCountryCode(s.country);
+  const form = String(s.form || "ecode").toLowerCase();
+  const cardType = form.includes("physical") ? "physical" : "ecode";
+  const rate = s.rate != null && Number.isFinite(Number(s.rate)) ? Number(s.rate) : null;
+  const minimum = s.minimum != null && Number.isFinite(Number(s.minimum)) ? Number(s.minimum) : null;
+  return {
+    id: String(s.id),
+    provider: "prestmit",
+    name: String(s.name || `Gift card ${s.id}`),
+    category_name: categoryName || s.category?.name || "Gift card",
+    image: s.image || s.logo || s.logo_url || s.image_url || s.cardImage || s.picture || null,
+    country_code: code,
+    country_label: code ? null : (s.country ? String(s.country) : null),
+    currency: String(s.currency || "USD").toUpperCase(),
+    countries: code ? [{ code, label: String(s.country || code), currency: String(s.currency || "USD").toUpperCase() }] : [],
+    card_types: [cardType],
+    sub_types: [],
+    min_amount: minimum,
+    max_amount: null,
+    rate_ngn: rate,
+    rate,
+    minimum,
+    form: s.form || null,
+    terms: s.terms || null,
+  };
+}
+
 router.get("/sell/catalog", authenticateToken, checkSubscriptionStatus, async (_req, res) => {
-  const provider = await activeGiftcardProvider();
   try {
     if (!(await assertPersonalService(res, "giftcards"))) return;
-    if (provider === "sogo") {
-      // Rates are an ENHANCEMENT — a rates blip must never blank the whole
-      // catalogue (the "sell catalogue unavailable" production report).
-      const catalog = await sogo.giftcardSellCatalog();
-      const rates = await sogo.giftcardSellRates().catch((e: any) => {
-        console.warn("[giftcards] sell rates unavailable (catalog still served):", e?.message);
-        return null;
-      });
-      const rateBySlug = new Map<string, any>();
-      for (const r of Array.isArray(rates) ? rates : []) rateBySlug.set(String(r.slug), r.rates || r);
-      const giftcards = (catalog || []).map((entry: any) =>
-        normalizeSogoSellEntry({ ...entry, __rates: rateBySlug.get(String(entry.slug)) }));
-      // The client's payout preview uses the REAL platform fee, not a guess.
-      const { getPercent } = await import("../flags");
-      const sellFeePercent = await getPercent("giftcard_sell_fee_percent", 5);
-      return res.json({ success: true, provider, sell_fee_percent: sellFeePercent, giftcards });
+    const { getPercent } = await import("../flags");
+    const sellFeePercent = await getPercent("giftcard_sell_fee_percent", 5);
+    const chain = await lookupChain("sell");
+    let lastError: any = null;
+
+    for (const provider of chain) {
+      try {
+        if (provider === "sogo") {
+          const started = Date.now();
+          // Rates are an ENHANCEMENT — a rates blip must never blank the whole
+          // catalogue (the "sell catalogue unavailable" production report).
+          const catalog = await sogo.giftcardSellCatalog();
+          const rates = await sogo.giftcardSellRates().catch((e: any) => {
+            console.warn("[giftcards] sell rates unavailable (catalog still served):", e?.message);
+            return null;
+          });
+          const rateBySlug = new Map<string, any>();
+          for (const r of Array.isArray(rates) ? rates : []) rateBySlug.set(String(r.slug), r.rates || r);
+          const giftcards = (catalog || []).map((entry: any) =>
+            normalizeSogoSellEntry({ ...entry, __rates: rateBySlug.get(String(entry.slug)) }));
+          await noteLookup("sogo", "sell", true, undefined, Date.now() - started);
+          return res.json({ success: true, provider, sell_fee_percent: sellFeePercent, giftcards });
+        }
+
+        // ---- Prestmit sell catalog (unified shape) -------------------------
+        const started = Date.now();
+        const data = await prestmit.sellRateCalculatorData();
+        const subs = data?.sellableGiftcards || [];
+        const cats = new Map<number, string>((data?.giftCardCategories || []).map((c: any) => [c.id, c.name]));
+        const giftcards = subs
+          .filter((s: any) => s?.id != null)
+          .map((s: any) => normalizePrestmitSellEntry(s, cats.get(Number(s.category_id ?? s.categoryId ?? -1))));
+        await noteLookup("prestmit", "sell", true, undefined, Date.now() - started);
+        return res.json({
+          success: true,
+          provider,
+          sell_fee_percent: sellFeePercent,
+          giftcards,
+          rate_conversions: data?.rateConversions || null,
+          payout_methods: data?.sellGiftcardPayoutMethods || null,
+        });
+      } catch (e: any) {
+        lastError = e;
+        console.warn(`[giftcards] sell catalog on ${provider} failed — ${e?.message}; trying next provider`);
+        await noteLookup(provider, "sell", false, e?.message);
+      }
     }
-    // Prestmit (legacy shape preserved)
-    const data = await prestmit.sellRateCalculatorData();
-    const subs = data?.sellableGiftcards || [];
-    const cats = new Map<number, string>((data?.giftCardCategories || []).map((c: any) => [c.id, c.name]));
-    const giftcards = subs
-      .filter((s: any) => s?.id != null)
-      .map((s: any) => ({
-        id: Number(s.id),
-        provider: "prestmit",
-        name: String(s.name || `Gift card ${s.id}`),
-        category_id: s.category?.id ?? s.category_id ?? null,
-        category_name: cats.get(Number(s.category_id ?? s.categoryId ?? -1)) || (s.category?.name ?? undefined),
-        image: s.image || s.logo || s.logo_url || s.image_url || s.cardImage || s.picture || null,
-        rate: s.rate != null ? Number(s.rate) : null,
-        minimum: s.minimum != null ? Number(s.minimum) : null,
-        form: s.form || null,
-        country: s.country || null,
-        terms: s.terms || null,
-        currency: s.currency || "USD",
-      }));
-    res.json({
-      success: true,
-      provider,
-      giftcards,
-      rate_conversions: data?.rateConversions || null,
-      payout_methods: data?.sellGiftcardPayoutMethods || null,
+    console.error("gc sell catalog error:", lastError?.message);
+    res.status(502).json({
+      success: false,
+      error: userSafeErr(lastError ? sogo.sogoErr(lastError) : "No gift card sell provider is currently available"),
     });
   } catch (e: any) {
     console.error("gc sell catalog error:", e?.message);
-    res.status(502).json({ success: false, error: userSafeErr(provider === "prestmit" ? prestmit.prestmitErr(e) : sogo.sogoErr(e)) });
+    res.status(502).json({ success: false, error: userSafeErr(sogo.sogoErr(e)) });
   }
 });
 
@@ -298,20 +401,40 @@ router.get("/sell/categories", authenticateToken, async (_req, res) => {
  * sub-type/tier structures passed through untouched for the client to render.
  */
 router.get("/sell/rates", authenticateToken, checkSubscriptionStatus, async (req, res) => {
-  const provider = await activeGiftcardProvider();
   try {
     const slug = String(req.query.slug || "").trim().toLowerCase() || undefined;
-    if (provider === "sogo") {
-      const rates = await sogo.giftcardSellRates(slug);
-      // Live platform fee so client payout calculators never hardcode a guess.
-      return res.json({ success: true, provider, data: rates, sell_fee_percent: await sellFeePercent() });
+    const chain = await lookupChain("sell");
+    let lastError: any = null;
+    for (const provider of chain) {
+      try {
+        if (provider === "sogo") {
+          const rates = await sogo.giftcardSellRates(slug);
+          // Live platform fee so client payout calculators never hardcode a guess.
+          return res.json({ success: true, provider, data: rates, sell_fee_percent: await sellFeePercent() });
+        }
+        // Prestmit: rates ride on the rate-calculator data — return the
+        // sellable list (filtered to the requested card when it matches by id
+        // or display name; the client derives slug from the card name).
+        const data = await prestmit.sellRateCalculatorData();
+        let rows: any[] = data?.sellableGiftcards || [];
+        if (slug) {
+          const byId = rows.filter((s: any) => String(s.id) === slug);
+          const byName = byId.length ? byId : rows.filter((s: any) =>
+            String(s.name || "").toLowerCase().replace(/[^a-z0-9]+/g, "-") === slug);
+          if (byName.length) rows = byName;
+        }
+        return res.json({ success: true, provider, data: rows, sell_fee_percent: await sellFeePercent() });
+      } catch (e: any) {
+        lastError = e;
+        console.warn(`[giftcards] sell rates on ${provider} failed — ${e?.message}; trying next provider`);
+        await noteLookup(provider, "sell", false, e?.message);
+      }
     }
-    // Prestmit: rates already ride on the catalog — return the sellable list.
-    const data = await prestmit.sellRateCalculatorData();
-    return res.json({ success: true, provider, data: data?.sellableGiftcards || [], sell_fee_percent: await sellFeePercent() });
+    console.error("gc sell rates error:", lastError?.message);
+    res.status(502).json({ success: false, error: userSafeErr(lastError ? sogo.sogoErr(lastError) : "No gift card sell provider is currently available") });
   } catch (e: any) {
     console.error("gc sell rates error:", e?.message);
-    res.status(502).json({ success: false, error: userSafeErr(provider === "prestmit" ? prestmit.prestmitErr(e) : sogo.sogoErr(e)) });
+    res.status(502).json({ success: false, error: userSafeErr(sogo.sogoErr(e)) });
   }
 });
 
@@ -330,25 +453,30 @@ router.get("/sell/subcategories", authenticateToken, async (req, res) => {
 });
 
 router.get("/sell/countries", authenticateToken, async (_req, res) => {
-  try {
-    const provider = await activeGiftcardProvider();
-    if (provider === "sogo") {
-      const catalog = await sogo.giftcardSellCatalog();
-      const seen = new Map<string, any>();
-      for (const brand of catalog || []) {
-        for (const c of brand.countries || []) {
-          if (c?.code && !seen.has(String(c.code))) {
-            seen.set(String(c.code), { code: c.code, label: c.label || c.code, currency: c.currency || null });
+  const chain = await lookupChain("sell");
+  let lastError: any = null;
+  for (const provider of chain) {
+    try {
+      if (provider === "sogo") {
+        const catalog = await sogo.giftcardSellCatalog();
+        const seen = new Map<string, any>();
+        for (const brand of catalog || []) {
+          for (const c of brand.countries || []) {
+            if (c?.code && !seen.has(String(c.code))) {
+              seen.set(String(c.code), { code: c.code, label: c.label || c.code, currency: c.currency || null });
+            }
           }
         }
+        return res.json({ success: true, provider, countries: Array.from(seen.values()) });
       }
-      return res.json({ success: true, provider, countries: Array.from(seen.values()) });
+      const countries = await prestmit.sellCountries();
+      return res.json({ success: true, provider, countries });
+    } catch (e: any) {
+      lastError = e;
+      await noteLookup(provider, "sell", false, e?.message);
     }
-    const countries = await prestmit.sellCountries();
-    res.json({ success: true, provider, countries });
-  } catch (e: any) {
-    res.status(502).json({ success: false, error: userSafeErr(prestmit.prestmitErr(e)) });
   }
+  res.status(502).json({ success: false, error: userSafeErr(lastError ? prestmit.prestmitErr(lastError) : "No gift card sell provider is currently available") });
 });
 
 router.get("/sell/payout-methods", authenticateToken, async (_req, res) => {
@@ -392,7 +520,16 @@ router.post("/sell", authenticateToken, requirePersonalKyc(), checkSubscriptionS
   // The catalog entry the client selected belongs to THIS provider; routing
   // may still move the trade to the other provider (auto best-rate / manual /
   // per-product overrides).
-  const catalogProvider = await activeGiftcardProvider();
+  let catalogProvider = await activeGiftcardProvider();
+  // FAILOVER-AWARE OWNERSHIP: the sell CATALOG the user picked from may have
+  // been served by the OTHER provider (auto failover when the active one can't
+  // serve sell — e.g. Prestmit "service_unavailable"). Sogo ids are slugs
+  // ("amazon-us"), Prestmit ids are numeric — when both providers are
+  // configured the id shape tells us who owns the card, so the trade always
+  // lands on a provider that actually has this product.
+  if (sogo.isSogoConfigured() && prestmit.isPrestmitConfigured()) {
+    catalogProvider = /^\d+$/.test(String(req.body?.giftcard_id || "").trim()) ? "prestmit" : "sogo";
+  }
   let provider: string = catalogProvider;
   try {
     if (!(await assertPersonalService(res, "giftcards"))) return;
@@ -558,9 +695,13 @@ router.post("/sell", authenticateToken, requirePersonalKyc(), checkSubscriptionS
     if (!Number.isFinite(giftcardId)) {
       return res.status(400).json({ success: false, error: "giftcard_id must be the numeric catalog id for the active provider" });
     }
-    if (!stored.length && !comments) {
+    // The e-code text (additional_info) is legitimate evidence on its own —
+    // e-code-only submissions (no photo) were wrongly 400-ing even though the
+    // client pasted the full code.
+    if (!stored.length && !comments && !ecode) {
       return res.status(400).json({ success: false, error: "Attach a photo of the gift card or paste the eCode" });
     }
+    const prestmitComments = comments || ecode || "Submitted via MetriCorex";
 
     const nameLookup = await prestmit.sellRateCalculatorData().catch(() => null);
     const gc = (nameLookup?.sellableGiftcards || []).find((s: any) => Number(s.id) === giftcardId);
@@ -572,7 +713,7 @@ router.post("/sell", authenticateToken, requirePersonalKyc(), checkSubscriptionS
           status, comments, attachments)
        VALUES ($1,$2,$3,'prestmit',$4,$5,$6,$7,'pending',$8,$9::jsonb) RETURNING *`,
       [userId, walletId, reference, String(giftcardId), giftcardName, amount, payoutMethod,
-       comments || null, JSON.stringify(stored.map((s) => s.url))],
+       prestmitComments || null, JSON.stringify(stored.map((s) => s.url))],
     );
 
     try {
@@ -580,7 +721,7 @@ router.post("/sell", authenticateToken, requirePersonalKyc(), checkSubscriptionS
         giftcardId,
         amount,
         payoutMethod,
-        comments: comments || "Submitted via MetriCorex",
+        comments: prestmitComments,
         uniqueIdentifier: reference,
         attachments: stored
           .filter((s) => s.buffer)
@@ -794,150 +935,186 @@ router.post("/sell/:reference/sync", authenticateToken, checkSubscriptionStatus,
 // BUY
 // ---------------------------------------------------------------------------
 router.get("/buy/catalog", authenticateToken, checkSubscriptionStatus, async (req, res) => {
-  const provider = await activeGiftcardProvider();
   try {
     if (!(await assertPersonalService(res, "giftcards"))) return;
     const page = Math.max(1, Number(req.query.page) || 1);
     const perPage = Math.min(Math.max(Number(req.query.perPage) || 25, 1), 25);
     const search = String(req.query.search || "").trim().toLowerCase();
     const countryFilter = String(req.query.countryCode || req.query.currencyCode || "").trim().toUpperCase();
+    const chain = await lookupChain("buy");
+    let lastError: any = null;
 
-    if (provider === "sogo") {
-      // Sogo REQUIRES country_code on /buy/products — fan out across the
-      // country list (bounded) when no filter is supplied, then merge.
-      const raw = await sogo.giftcardBuyProducts({
-        country_code: countryFilter || undefined,
-        search: search || undefined,
-        page,
-      });
-      let products: any[] = Array.isArray(raw) ? raw : (raw?.data || raw?.products || []);
-      if (search) {
-        products = products.filter((p) =>
-          String(p.product_name || p.brand_name || "").toLowerCase().includes(search)
-          || String(p.category_name || "").toLowerCase().includes(search));
+    for (const provider of chain) {
+      try {
+        if (provider === "sogo") {
+          const started = Date.now();
+          // Sogo REQUIRES country_code on /buy/products — fan out across the
+          // country list (bounded) when no filter is supplied, then merge.
+          const raw = await sogo.giftcardBuyProducts({
+            country_code: countryFilter || undefined,
+            search: search || undefined,
+            page,
+          });
+          let products: any[] = Array.isArray(raw) ? raw : (raw?.data || raw?.products || []);
+          if (search) {
+            products = products.filter((p) =>
+              String(p.product_name || p.brand_name || "").toLowerCase().includes(search)
+              || String(p.category_name || "").toLowerCase().includes(search));
+          }
+          const giftcards = products.map((p: any) => ({
+            sku: String(p.product_id),
+            provider: "sogo",
+            title: p.product_name || p.brand_name || `Product ${p.product_id}`,
+            brand: p.brand_name || null,
+            description: p.redeem_instruction?.concise || null,
+            image: (p.logo_urls || [])[0] || null,
+            min_price: p.min_recipient_denomination != null ? Number(p.min_recipient_denomination) : (p.fixed_recipient_denominations?.[0] != null ? Number(p.fixed_recipient_denominations[0]) : 0),
+            max_price: p.max_recipient_denomination != null ? Number(p.max_recipient_denomination) : (p.fixed_recipient_denominations?.slice(-1)?.[0] != null ? Number(p.fixed_recipient_denominations.slice(-1)[0]) : 0),
+            denomination_type: p.denomination_type || null,
+            denominations: p.fixed_recipient_denominations || [],
+            currency: p.currency_code || "USD",
+            category: p.category_name || null,
+            country_code: p.country_code || null,
+            country_name: p.country_name || null,
+            country_flag_url: p.country_flag_url || null,
+          }));
+          await noteLookup("sogo", "buy", true, undefined, Date.now() - started);
+          return res.json({
+            success: true,
+            provider,
+            enabled: true,
+            payment_methods: ["NAIRA"],
+            giftcards,
+            page,
+            total: giftcards.length,
+            total_pages: 1,
+          });
+        }
+
+        // ---- Prestmit buy catalog (legacy shape preserved) -----------------
+        const started = Date.now();
+        // Config V2 is the CURRENT endpoint (plain /config is deprecated by
+        // Prestmit) — fall back to v1 for accounts that have not been migrated.
+        const [cfg, catalogPage] = await Promise.all([
+          prestmit.buyConfigV2().catch(() => prestmit.buyConfig().catch(() => null)),
+          prestmit.fetchBuyableGiftcards({ currencyCode: countryFilter || undefined, page, perPage, title: search || undefined }),
+        ]);
+        let cards: any[] = catalogPage?.data || catalogPage?.availableGiftCards || [];
+        if (search) {
+          cards = cards.filter((c) =>
+            String(c.title || "").toLowerCase().includes(search)
+            || (c.categories || []).some((x: any) => String(x?.name || "").toLowerCase().includes(search)));
+        }
+        const meta = catalogPage?.meta || {};
+        await noteLookup("prestmit", "buy", true, undefined, Date.now() - started);
+        return res.json({
+          success: true,
+          provider,
+          enabled: cfg ? cfg.enabled !== false : true,
+          payment_methods: cfg?.paymentMethods || ["NAIRA", "CEDIS"],
+          payment_methods_all: cfg?.paymentMethodsAll || cfg?.paymentMethodsAvailability || null,
+          giftcards: cards.map((c: any) => ({
+            sku: c.sku,
+            provider: "prestmit",
+            upc: c.upc ?? null,
+            title: c.title,
+            description: c.description || null,
+            image: c.imageUrl || c.image || c.logo || c.logo_url || c.image_url || c.picture || null,
+            min_price: Number(c.minPrice ?? 0),
+            max_price: Number(c.maxPrice ?? 0),
+            currency: c.currency?.code || null,
+            currency_symbol: c.currency?.symbol || null,
+            categories: (c.categories || []).map((x: any) => x.name),
+            regions: (c.regions || []).map((x: any) => ({ name: x.name, code: x.code })),
+            pre_order: !!c.preOrder,
+          })),
+          page: meta.current_page ? Number(meta.current_page) : page,
+          total: meta.total != null ? Number(meta.total) : cards.length,
+          total_pages: meta.last_page ? Number(meta.last_page) : 1,
+        });
+      } catch (e: any) {
+        lastError = e;
+        console.warn(`[giftcards] buy catalog on ${provider} failed — ${e?.message}; trying next provider`);
+        await noteLookup(provider, "buy", false, e?.message);
       }
-      const giftcards = products.map((p: any) => ({
-        sku: String(p.product_id),
-        provider: "sogo",
-        title: p.product_name || p.brand_name || `Product ${p.product_id}`,
-        brand: p.brand_name || null,
-        description: p.redeem_instruction?.concise || null,
-        image: (p.logo_urls || [])[0] || null,
-        min_price: p.min_recipient_denomination != null ? Number(p.min_recipient_denomination) : (p.fixed_recipient_denominations?.[0] != null ? Number(p.fixed_recipient_denominations[0]) : 0),
-        max_price: p.max_recipient_denomination != null ? Number(p.max_recipient_denomination) : (p.fixed_recipient_denominations?.slice(-1)?.[0] != null ? Number(p.fixed_recipient_denominations.slice(-1)[0]) : 0),
-        denomination_type: p.denomination_type || null,
-        denominations: p.fixed_recipient_denominations || [],
-        currency: p.currency_code || "USD",
-        category: p.category_name || null,
-        country_code: p.country_code || null,
-        country_name: p.country_name || null,
-        country_flag_url: p.country_flag_url || null,
-      }));
-      return res.json({
-        success: true,
-        provider,
-        enabled: true,
-        payment_methods: ["NAIRA"],
-        giftcards,
-        page,
-        total: giftcards.length,
-        total_pages: 1,
-      });
     }
-
-    // ---- Prestmit (legacy shape preserved) --------------------------------
-    // Config V2 is the CURRENT endpoint (plain /config is deprecated by
-    // Prestmit) — fall back to v1 for accounts that have not been migrated.
-    const [cfg, catalogPage] = await Promise.all([
-      prestmit.buyConfigV2().catch(() => prestmit.buyConfig().catch(() => null)),
-      prestmit.fetchBuyableGiftcards({ currencyCode: countryFilter || undefined, page, perPage, title: search || undefined }),
-    ]);
-    let cards: any[] = catalogPage?.data || catalogPage?.availableGiftCards || [];
-    if (search) {
-      cards = cards.filter((c) =>
-        String(c.title || "").toLowerCase().includes(search)
-        || (c.categories || []).some((x: any) => String(x?.name || "").toLowerCase().includes(search)));
-    }
-    const meta = catalogPage?.meta || {};
-    res.json({
-      success: true,
-      provider,
-      enabled: cfg ? cfg.enabled !== false : true,
-      payment_methods: cfg?.paymentMethods || ["NAIRA", "CEDIS"],
-      payment_methods_all: cfg?.paymentMethodsAll || cfg?.paymentMethodsAvailability || null,
-      giftcards: cards.map((c: any) => ({
-        sku: c.sku,
-        provider: "prestmit",
-        upc: c.upc ?? null,
-        title: c.title,
-        description: c.description || null,
-        image: c.imageUrl || c.image || c.logo || c.logo_url || c.image_url || c.picture || null,
-        min_price: Number(c.minPrice ?? 0),
-        max_price: Number(c.maxPrice ?? 0),
-        currency: c.currency?.code || null,
-        currency_symbol: c.currency?.symbol || null,
-        categories: (c.categories || []).map((x: any) => x.name),
-        regions: (c.regions || []).map((x: any) => ({ name: x.name, code: x.code })),
-        pre_order: !!c.preOrder,
-      })),
-      page: meta.current_page ? Number(meta.current_page) : page,
-      total: meta.total != null ? Number(meta.total) : cards.length,
-      total_pages: meta.last_page ? Number(meta.last_page) : 1,
+    console.error("gc buy catalog error:", lastError?.message);
+    res.status(502).json({
+      success: false,
+      error: userSafeErr(lastError ? prestmit.prestmitErr(lastError) : "No gift card buy provider is currently available"),
     });
   } catch (e: any) {
     console.error("gc buy catalog error:", e?.message);
-    res.status(502).json({ success: false, error: userSafeErr(provider === "prestmit" ? prestmit.prestmitErr(e) : sogo.sogoErr(e)) });
+    res.status(502).json({ success: false, error: userSafeErr(sogo.sogoErr(e)) });
   }
 });
 
 router.get("/buy/currencies", authenticateToken, async (_req, res) => {
-  const provider = await activeGiftcardProvider();
-  try {
-    if (provider === "sogo") {
-      const countries = await sogo.giftcardBuyCountries();
-      const currencies = Array.from(new Set((countries || []).map((c: any) => c.currency_code).filter(Boolean)));
-      return res.json({ success: true, provider, currencies, countries });
+  const chain = await lookupChain("buy");
+  let lastError: any = null;
+  for (const provider of chain) {
+    try {
+      if (provider === "sogo") {
+        const countries = await sogo.giftcardBuyCountries();
+        const currencies = Array.from(new Set((countries || []).map((c: any) => c.currency_code).filter(Boolean)));
+        return res.json({ success: true, provider, currencies, countries });
+      }
+      const currencies = await prestmit.buyCurrencies();
+      return res.json({ success: true, provider, currencies });
+    } catch (e: any) {
+      lastError = e;
+      await noteLookup(provider, "buy", false, e?.message);
     }
-    const currencies = await prestmit.buyCurrencies();
-    res.json({ success: true, provider, currencies });
-  } catch (e: any) {
-    res.status(502).json({ success: false, error: userSafeErr(provider === "prestmit" ? prestmit.prestmitErr(e) : sogo.sogoErr(e)) });
   }
+  res.status(502).json({ success: false, error: userSafeErr(lastError ? prestmit.prestmitErr(lastError) : "No gift card buy provider is currently available") });
 });
 
 /**
  * BUY FLOW STEP 1 — countries with buyable products. The client's buy flow
  * is: pick country → products for that country → calculate → buy.
+ * FAILOVER: the active provider is tried first, then the other configured
+ * provider — a "service_unavailable" on one provider can never blank the
+ * whole buy flow.
  */
 router.get("/buy/countries", authenticateToken, checkSubscriptionStatus, async (_req, res) => {
-  const provider = await activeGiftcardProvider();
-  try {
-    if (provider === "sogo") {
-      const countries = await sogo.giftcardBuyCountries();
-      return res.json({ success: true, provider, countries });
-    }
-    // Prestmit buyable regions derive from the BUY catalog
-    // (fetch-buyable-giftcards exposes region objects; a few bounded pages
-    // cover the whole catalog — sell-rate data must NOT be used for buy).
-    const seen = new Map<string, { country_code: string; country_name: string }>();
-    for (let p = 1; p <= 3; p++) {
-      const pageData = await prestmit.fetchBuyableGiftcards({ page: p, perPage: 25 }).catch(() => null);
-      const cards = pageData?.data || [];
-      for (const c of cards || []) {
-        for (const r of c.regions || []) {
-          const code = String(r?.code || "").toUpperCase();
-          if (code && !seen.has(code)) seen.set(code, { country_code: code, country_name: String(r?.name || code) });
-        }
+  const chain = await lookupChain("buy");
+  let lastError: any = null;
+  for (const provider of chain) {
+    try {
+      if (provider === "sogo") {
+        const countries = await sogo.giftcardBuyCountries();
+        return res.json({ success: true, provider, countries });
       }
-      const lastPage = Number(pageData?.meta?.last_page || 1);
-      if (p >= lastPage) break;
+      // Prestmit buyable regions derive from the BUY catalog
+      // (fetch-buyable-giftcards exposes region objects; a few bounded pages
+      // cover the whole catalog — sell-rate data must NOT be used for buy).
+      // NOTE: the FIRST page fetch is allowed to THROW so the failover chain
+      // can move to the next provider — swallowing it here used to answer
+      // "prestmit + zero countries" on a provider outage.
+      const seen = new Map<string, { country_code: string; country_name: string }>();
+      for (let p = 1; p <= 3; p++) {
+        const pageData = p === 1
+          ? await prestmit.fetchBuyableGiftcards({ page: p, perPage: 25 })
+          : await prestmit.fetchBuyableGiftcards({ page: p, perPage: 25 }).catch(() => null);
+        const cards = pageData?.data || [];
+        for (const c of cards || []) {
+          for (const r of c.regions || []) {
+            const code = String(r?.code || "").toUpperCase();
+            if (code && !seen.has(code)) seen.set(code, { country_code: code, country_name: String(r?.name || code) });
+          }
+        }
+        const lastPage = Number(pageData?.meta?.last_page || 1);
+        if (p >= lastPage) break;
+      }
+      const countries = Array.from(seen.values());
+      return res.json({ success: true, provider, countries });
+    } catch (e: any) {
+      lastError = e;
+      await noteLookup(provider, "buy", false, e?.message);
     }
-    const countries = Array.from(seen.values());
-    return res.json({ success: true, provider, countries });
-  } catch (e: any) {
-    console.error("gc buy countries error:", e?.message);
-    res.status(502).json({ success: false, error: userSafeErr(provider === "prestmit" ? prestmit.prestmitErr(e) : sogo.sogoErr(e)) });
   }
+  console.error("gc buy countries error:", lastError?.message);
+  res.status(502).json({ success: false, error: userSafeErr(lastError ? prestmit.prestmitErr(lastError) : "No gift card buy provider is currently available") });
 });
 
 // Contract note: the personal-web client reads the quote from r.data ITSELF

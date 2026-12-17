@@ -626,16 +626,31 @@ export async function giftcardBuyCountries(): Promise<any[]> {
 
 /**
  * Buyable products. NOTE: the sandbox (and live) REQUIRE country_code —
- * "The country code field is required." — so we fan out the catalog across
- * the country list when no filter is given (cached, paginated by page).
+ * "The country code field is required." — so the unsearched catalog is fanned
+ * out across the country list when no filter is given (cached, paginated by
+ * page).
+ *
+ * SEARCH FIX: `search` is NO LONGER forwarded to Sogo. A bare search used to
+ * fan out 12 provider calls PER DISTINCT QUERY STRING — every keystroke
+ * burned the 10 req/min sandbox quota, per-country 429s were silently
+ * skipped, and the empty merge was cached as a full-TTL success, so the
+ * mobile buy search returned nothing (and kept returning nothing) after a
+ * few characters. Instead the CACHED unsearched catalog (shared with the
+ * plain catalog load — typically zero extra provider calls) is filtered
+ * locally on the same fields the route matches, for both the country and
+ * no-country scopes. Empty results are also cached for only 15s so quota
+ * recovery shows up immediately instead of after the full TTL.
  */
 export async function giftcardBuyProducts(opts: { country_code?: string; search?: string; page?: number } = {}): Promise<any> {
-  const key = `gc:buy:products:${opts.country_code || "ALL"}:${(opts.search || "").toLowerCase()}:${opts.page || 1}`;
-  return cached(key, async () => {
+  const query = (opts.search || "").trim().toLowerCase();
+  const key = `gc:buy:products:${opts.country_code || "ALL"}::${opts.page || 1}`;
+
+  // Local filter over the cached unsearched catalog (no provider traffic).
+  const value = await cached(key, async () => {
     // Explicit country filter → single call (returns a flat product array).
     if (opts.country_code) {
       const body = await sogoRequest<any>("GET", "/gift-cards/buy/products", {
-        params: { country_code: opts.country_code, ...(opts.search ? { search: opts.search } : {}) },
+        params: { country_code: opts.country_code },
       });
       return unwrap<any[]>(body, []);
     }
@@ -650,7 +665,7 @@ export async function giftcardBuyProducts(opts: { country_code?: string; search?
     for (const code of codes) {
       try {
         const body = await sogoRequest<any>("GET", "/gift-cards/buy/products", {
-          params: { country_code: code, ...(opts.search ? { search: opts.search } : {}) },
+          params: { country_code: code },
         });
         const list = unwrap<any[]>(body, []);
         for (const p of list) {
@@ -660,6 +675,19 @@ export async function giftcardBuyProducts(opts: { country_code?: string; search?
     }
     return merged;
   });
+
+  // Empty results must not poison the cache for the whole TTL — a burst of
+  // 429-skipped country calls would otherwise keep the catalog "empty" for
+  // 90s even after the quota window resets.
+  if (Array.isArray(value) && value.length === 0) {
+    cache.set(key, { at: Date.now() - (CATALOG_TTL_MS - 15_000), value });
+  }
+
+  if (!query) return value;
+  const products = Array.isArray(value) ? value : [];
+  return products.filter((p) =>
+    String(p?.product_name || p?.brand_name || "").toLowerCase().includes(query)
+    || String(p?.category_name || "").toLowerCase().includes(query));
 }
 
 /** Exact NGN price for product_id + amount + quantity (slippage guard input). */

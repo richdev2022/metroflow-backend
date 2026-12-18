@@ -125,7 +125,7 @@ import { query } from "../db";
 import * as sogo from "../services/sogo";
 import * as prestmit from "../services/prestmit";
 import { invalidateRoutingCaches } from "../features/personal/giftcard-routing";
-import giftcardRouter from "../features/personal/routes/giftcards";
+import giftcardRouter, { resetBuyCatalogCaches } from "../features/personal/routes/giftcards";
 
 const OLD_ENV = process.env;
 
@@ -159,6 +159,7 @@ beforeEach(() => {
   for (const k of Object.keys(settingsMock)) delete settingsMock[k];
   (query as any).mockClear?.();
   invalidateRoutingCaches();
+  resetBuyCatalogCaches();
 });
 
 afterEach(async () => {
@@ -265,6 +266,89 @@ describe("GET /giftcards/buy/* — provider failover", () => {
     expect(r.status).toBe(200);
     expect(r.body.provider).toBe("sogo");
     expect(r.body.countries.length).toBeGreaterThan(0);
+  });
+
+  it("buy countries: prestmit config-v2 countries serve the picker even when catalog rows carry no regions", async () => {
+    // The live failure — catalog succeeds but exposes no region objects, so
+    // the old regions-only derivation answered a quiet 200 with an EMPTY list.
+    (prestmit.buyConfigV2 as any).mockResolvedValue({
+      enabled: true,
+      paymentMethods: ["NAIRA", "CEDIS"],
+      countries: [
+        { name: "United States", code: "us", flag: "🇺🇸", currency: { currency: "US Dollar", symbol: "$", code: "USD" } },
+        { name: "Global", code: "gl", flag: "🌐", currency: { currency: "Global", symbol: "$", code: "glc" } },
+      ],
+    });
+    (prestmit.fetchBuyableGiftcards as any).mockResolvedValue({ data: [{ sku: 4611, title: "Amazon", regions: [] }], meta: { last_page: 1 } });
+    call = await startApp();
+    const r = await call("/buy/countries");
+    expect(r.status).toBe(200);
+    expect(r.body.provider).toBe("prestmit");
+    expect(r.body.countries.length).toBe(2);
+    const us = r.body.countries.find((c: any) => c.country_code === "US");
+    expect(us).toMatchObject({ country_name: "United States", code: "US", label: "United States", flag: "🇺🇸", currency: "USD", currency_symbol: "$" });
+    // Global keeps its placeholder flag (the code-derived US flag must not leak).
+    const gl = r.body.countries.find((c: any) => c.country_code === "GL");
+    expect(gl.flag).toBe("🌐");
+  });
+
+  it("buy countries: config countries AND catalog regions merge without duplicates", async () => {
+    (prestmit.buyConfigV2 as any).mockResolvedValue({
+      countries: [{ name: "United States", code: "us", currency: { code: "usd" } }],
+      availableGiftCards: [{ sku: 1, regions: [{ name: "Canada", code: "ca" }] }],
+    });
+    (prestmit.fetchBuyableGiftcards as any).mockResolvedValue({
+      data: [{ sku: 4611, regions: [{ name: "United States", code: "US" }, { name: "Canada", code: "CA" }] }],
+      meta: { last_page: 1 },
+    });
+    call = await startApp();
+    const r = await call("/buy/countries");
+    expect(r.status).toBe(200);
+    const codes = r.body.countries.map((c: any) => c.country_code).sort();
+    expect(codes).toEqual(["CA", "US"]);
+    expect(r.body.countries.find((c: any) => c.country_code === "US").flag).toBe("🇺🇸");
+  });
+
+  it("buy countries: prestmit with NO config countries and NO regions fails over to sogo (never an empty 200)", async () => {
+    (prestmit.buyConfigV2 as any).mockResolvedValue({});
+    (prestmit.fetchBuyableGiftcards as any).mockResolvedValue({ data: [{ sku: 4611, regions: [] }], meta: { last_page: 1 } });
+    call = await startApp();
+    const r = await call("/buy/countries");
+    expect(r.status).toBe(200);
+    expect(r.body.provider).toBe("sogo");
+    expect(r.body.countries.length).toBeGreaterThan(0);
+  });
+
+  it("buy currencies: prestmit answers the {success, currencies} envelope with a NON-empty list", async () => {
+    (prestmit.buyCurrencies as any).mockResolvedValue([
+      { name: "US Dollar", code: "usd", symbol: "$" },
+      { name: "Nigerian Naira", code: "ngn", symbol: "₦" },
+    ]);
+    call = await startApp();
+    const r = await call("/buy/currencies");
+    expect(r.status).toBe(200);
+    expect(r.body.provider).toBe("prestmit");
+    expect(r.body.currencies.map((c: any) => c.code)).toEqual(["usd", "ngn"]);
+  });
+
+  it("buy catalog: a region filter keeps cards without region data (they adopt the picked country)", async () => {
+    (prestmit.buyConfigV2 as any).mockResolvedValue({ enabled: true });
+    (prestmit.fetchBuyableGiftcards as any).mockResolvedValue({
+      data: [
+        { sku: 4611, title: "Amazon Gift Card", minPrice: 10, maxPrice: 100, currency: { code: "USD", symbol: "$" }, regions: [] },
+        { sku: 4613, title: "iTunes", minPrice: 10, maxPrice: 100, currency: { code: "USD", symbol: "$" }, regions: [{ name: "Canada", code: "CA" }] },
+      ],
+      meta: { last_page: 1 },
+    });
+    call = await startApp();
+    const r = await call("/buy/catalog?countryCode=US");
+    expect(r.status).toBe(200);
+    expect(r.body.provider).toBe("prestmit");
+    // 4611 (no regions) adopts US; 4613 is Canada-only and stays filtered out.
+    expect(r.body.giftcards.map((g: any) => g.sku)).toEqual([4611]);
+    // Picking Global selects everything.
+    const all = await call("/buy/catalog?countryCode=GL");
+    expect(all.body.giftcards.length).toBe(2);
   });
 });
 

@@ -1213,7 +1213,13 @@ async function buildBuyCatalogPage(provider: RealProvider, allCards: BuyCatalogE
       || (c.categories || []).some((x: string) => String(x || "").toLowerCase().includes(search))
       || (c.regions || []).some((r: any) => String(r?.name || "").toLowerCase().includes(search)));
   }
-  if (region) rows = rows.filter((c) => (c.regions || []).some((r: any) => String(r?.code || "").toUpperCase() === region));
+  // "Global" (config-v2 code `gl`) selects everything; cards WITHOUT any
+  // region data adopt the picked country — the same semantics as the sogo
+  // branch and the sell flow (a provider row without a country list can
+  // never silently vanish under a region filter).
+  if (region && region !== "GL" && region !== "GLOBAL") {
+    rows = rows.filter((c) => !(c.regions || []).length || (c.regions || []).some((r: any) => String(r?.code || "").toUpperCase() === region));
+  }
   if (currency) rows = rows.filter((c) => String(c.currency || "").toUpperCase() === currency);
   if (category) rows = rows.filter((c) => (c.categories || []).some((x: string) => String(x || "").toLowerCase().includes(category)));
 
@@ -1410,28 +1416,76 @@ router.get("/buy/countries", authenticateToken, checkSubscriptionStatus, async (
         const countries = await sogo.giftcardBuyCountries();
         return res.json({ success: true, provider, countries });
       }
-      // Prestmit buyable regions derive from the BUY catalog
-      // (fetch-buyable-giftcards exposes region objects; a few bounded pages
-      // cover the whole catalog — sell-rate data must NOT be used for buy).
-      // NOTE: the FIRST page fetch is allowed to THROW so the failover chain
-      // can move to the next provider — swallowing it here used to answer
-      // "prestmit + zero countries" on a provider outage.
-      const seen = new Map<string, { country_code: string; country_name: string }>();
+      // Prestmit — the authoritative country list lives in BUY CONFIG V2
+      // (`countries[]` — the endpoint Prestmit documents for building the
+      // product selector: name, code, flag, currency). The catalog's region
+      // objects are merged in as a SECONDARY source for accounts whose config
+      // lacks the key. BOTH sources coming up empty is treated as a provider
+      // FAILURE so the failover chain can move on — a quiet 200 with
+      // `countries: []` here is what blanked the buy country picker after the
+      // Prestmit switch.
+      const cfg = await prestmit.buyConfigV2().catch(() => prestmit.buyConfig().catch(() => null));
+      const seen = new Map<string, any>();
+      const addCountry = (codeRaw: any, name: string | null, extra: any = {}) => {
+        const code = String(codeRaw ?? "").trim().toUpperCase();
+        if (!code || seen.has(code)) return;
+        // "Global" (config-v2 `gl`) is a region placeholder, not a country —
+        // it keeps the provider's globe emoji instead of a flag derived from
+        // the 2-char code (which would render Greenland's 🇬🇱).
+        const isGlobal = code === "GL" || code === "GLOBAL";
+        const iso2 = isGlobal ? "" : (String(extra.iso2 || "").toUpperCase() || (/^[A-Z]{2}$/.test(code) ? code : ""));
+        const providedFlag = extra.flag ? String(extra.flag) : null;
+        const derivedFlag = iso2 ? iso2.replace(/./g, (ch) => String.fromCodePoint(0x1f1e6 + ch.charCodeAt(0) - 65)) : null;
+        // A bare globe emoji carries no country information — only Global keeps it.
+        const flag = providedFlag && providedFlag !== "🌐" ? providedFlag : (isGlobal ? (providedFlag || "🌐") : derivedFlag);
+        seen.set(code, {
+          country_code: code,
+          country_name: String(name || code),
+          // Unified-shape aliases — clients render one component for either
+          // provider (the sell picker ships code/label/iso2/flag/currency).
+          code,
+          label: String(name || code),
+          iso2: iso2 || null,
+          flag: flag || null,
+          currency: extra.currency || null,
+          currency_symbol: extra.currency_symbol || null,
+        });
+      };
+      // 1) CONFIG countries[] — rows { name, code, flag, currency:{currency, symbol, code} }
+      for (const c of Array.isArray(cfg?.countries) ? cfg.countries : []) {
+        addCountry(
+          c?.code || c?.country_code || c?.iso2,
+          c?.name || c?.country_name || null,
+          {
+            flag: c?.flag ? String(c.flag) : null,
+            currency: c?.currency?.code ? String(c.currency.code).toUpperCase()
+              : (typeof c?.currency === "string" && c.currency ? c.currency.toUpperCase() : null),
+            currency_symbol: c?.currency?.symbol || null,
+          },
+        );
+      }
+      // 2) CONFIG availableGiftCards[].regions — region objects on the config catalog
+      for (const c of Array.isArray(cfg?.availableGiftCards) ? cfg.availableGiftCards : []) {
+        for (const r of Array.isArray(c?.regions) ? c.regions : []) {
+          addCountry(r?.code, r?.name || null);
+        }
+      }
+      // 3) CATALOG — regions from fetch-buyable-giftcards (bounded pages; the
+      // config response above already proves the provider is alive, so page
+      // errors are swallowed instead of aborting the merged list).
       for (let p = 1; p <= 3; p++) {
-        const pageData = p === 1
-          ? await prestmit.fetchBuyableGiftcards({ page: p, perPage: 25 })
-          : await prestmit.fetchBuyableGiftcards({ page: p, perPage: 25 }).catch(() => null);
+        const pageData = await prestmit.fetchBuyableGiftcards({ page: p, perPage: 25 }).catch(() => null);
         const cards = pageData?.data || [];
         for (const c of cards || []) {
           for (const r of c.regions || []) {
-            const code = String(r?.code || "").toUpperCase();
-            if (code && !seen.has(code)) seen.set(code, { country_code: code, country_name: String(r?.name || code) });
+            addCountry(r?.code, r?.name || null);
           }
         }
         const lastPage = Number(pageData?.meta?.last_page || 1);
         if (p >= lastPage) break;
       }
       const countries = Array.from(seen.values());
+      if (!countries.length) throw new Error("prestmit buy countries unavailable");
       return res.json({ success: true, provider, countries });
     } catch (e: any) {
       lastError = e;

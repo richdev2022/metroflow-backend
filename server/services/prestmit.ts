@@ -536,10 +536,25 @@ export async function fetchBuyableGiftcards(params: { currencyCode?: string; pag
   return body || {};
 }
 
+/**
+ * Currencies usable to filter the buy catalogue.
+ *
+ * The endpoint answers `{ success, currencies: [...] }` — the CURRENCIES key
+ * must be read explicitly (the old `body?.data || body` unwrap coerced the
+ * envelope object to `[]`, so the buy currency filter was ALWAYS empty after
+ * the Prestmit switch — the same failure mode the sell-country picker had).
+ * The combined filters endpoint is the fallback for accounts that never
+ * expose the dedicated route.
+ */
 export async function buyCurrencies(): Promise<any[]> {
-  const body = await prestmitGet<any>("/lookup/buy-giftcard-currencies");
-  const d = body?.data || body || [];
-  return Array.isArray(d) ? d : [];
+  const rows = (d: any): any[] => (Array.isArray(d) ? d : []);
+  try {
+    const body = await prestmitGet<any>("/lookup/buy-giftcard-currencies");
+    return rows(body?.currencies ?? body?.data ?? null);
+  } catch {
+    const body = await prestmitGet<any>("/lookup/sell-giftcard-filters");
+    return rows(body?.currencies ?? body?.data ?? null);
+  }
 }
 
 /** Stock check before creating an order. */

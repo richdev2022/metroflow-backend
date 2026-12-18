@@ -1423,6 +1423,46 @@ router.put("/profile/privacy", authenticateToken, async (req: AuthenticatedReque
     }
 });
 
+/**
+ * GET /settings/profile/username/check?username=handle
+ * REAL-TIME username validation for the profile editors (web + mobile type
+ * as-you-check). Same rules the PUT /settings/profile save enforces — the
+ * client never learns a name is free only to have the save reject it:
+ *   · format: 3-32 chars, a-z 0-9 dots underscores (lower-cased here)
+ *   · uniqueness: case-insensitive across users, excluding the caller
+ * Cheap (one indexed lookup), authed so the roster can't be enumerated by
+ * anonymous probing.
+ */
+router.get("/profile/username/check", authenticateToken, checkSubscriptionStatus, async (req: AuthenticatedRequest, res) => {
+    try {
+        const userId = req.user!.userId;
+        const handle = String(req.query?.username || "").trim().toLowerCase();
+        if (!handle) {
+            return res.json({ success: true, data: { available: false, reason: "required", message: "Pick a username" } });
+        }
+        if (!/^[a-z0-9._]{3,32}$/.test(handle)) {
+            const message = handle.length < 3
+                ? "Too short — at least 3 characters"
+                : handle.length > 32
+                    ? "Too long — 32 characters max"
+                    : "Only letters, numbers, dots and underscores";
+            return res.json({ success: true, data: { available: false, reason: "invalid", message } });
+        }
+        const taken = await query(
+            `SELECT id FROM users WHERE LOWER(username) = $1 AND id <> $2 LIMIT 1`,
+            [handle, userId],
+        );
+        if (taken.rows.length > 0) {
+            return res.json({ success: true, data: { available: false, reason: "taken", message: "That username is already taken" } });
+        }
+        return res.json({ success: true, data: { available: true, message: "Available" } });
+    } catch {
+        // Availability probe must never hard-fail the editor — the save path
+        // re-validates authoritatively anyway.
+        res.json({ success: true, data: { available: true, unknown: true } });
+    }
+});
+
 router.put("/profile", authenticateToken, checkSubscriptionStatus, async (req: AuthenticatedRequest, res) => {
     try {
         const userId = req.user!.userId;

@@ -6840,31 +6840,36 @@ protectedRouter.get("/virtual-accounts/personal-name", requirePermission('manage
 });
 
 /**
- * POST /admin/virtual-accounts/:walletId/regenerate
- * Regenerates a single business virtual account with the business name.
+ * POST /admin/virtual-accounts/:id/regenerate
+ * Regenerates a single virtual account on the admin-managed ACTIVE provider.
+ * Accepts EITHER the wallet id OR the virtual_accounts row id, and handles
+ * BOTH personal wallets (regenerated from the owner's verified BVN/NIN
+ * identity) and business wallets (regenerated with the business name).
+ *
+ * WHY THE REWRITE: the old handler inner-joined `businesses`, so every
+ * PERSONAL virtual account — 10 of the 11 production VAs — failed with
+ * 404 "Wallet not found" even though the wallet existed.
  */
-protectedRouter.post("/virtual-accounts/:walletId/regenerate", requirePermission('manage_finance'), async (req: AuthenticatedAdminRequest, res) => {
+protectedRouter.post("/virtual-accounts/:id/regenerate", requirePermission('manage_finance'), async (req: AuthenticatedAdminRequest, res) => {
     try {
-        const walletId = req.params.walletId;
-        const walletRes = await query(
-            `SELECT w.*, b.name AS business_name FROM wallets w JOIN businesses b ON b.id = w.business_id WHERE w.id = $1`,
-            [walletId],
+        const id = req.params.id;
+        // Resolve to the owning wallet: accept a wallet id first, then fall
+        // back to a virtual_accounts row id (the admin list exposes both).
+        let walletRes = await query(
+            `SELECT w.*, b.name AS business_name FROM wallets w LEFT JOIN businesses b ON b.id = w.business_id WHERE w.id = $1`,
+            [id],
         );
         if (walletRes.rows.length === 0) {
-            return res.status(404).json({ success: false, error: "Wallet not found" });
+            walletRes = await query(
+                `SELECT w.*, b.name AS business_name FROM wallets w
+                 LEFT JOIN businesses b ON b.id = w.business_id
+                 WHERE w.id = (SELECT wallet_id FROM virtual_accounts WHERE id = $1)`,
+                [id],
+            );
         }
         const wallet = walletRes.rows[0];
-        if (!wallet.business_id) {
-            return res.status(400).json({ success: false, error: "Not a business wallet" });
-        }
-
-        const ownerRes = await query(
-            `SELECT id, bvn, nin, phone_number FROM users WHERE business_id = $1 AND role = 'owner' LIMIT 1`,
-            [wallet.business_id],
-        );
-        const owner = ownerRes.rows[0];
-        if (!owner?.bvn) {
-            return res.status(400).json({ success: false, error: "Business owner has no BVN on file" });
+        if (!wallet?.id) {
+            return res.status(404).json({ success: false, error: "Wallet not found" });
         }
 
         const { getProvider, getActiveProviderName } = await import("../services/providers/factory");
@@ -6873,51 +6878,28 @@ protectedRouter.post("/virtual-accounts/:walletId/regenerate", requirePermission
         // so a Flutterwave-active deployment kept regenerating on Monnify.
         const providerName = (await getActiveProviderName().catch(() => null)) || wallet.payment_provider || undefined;
         const provider = getProvider(providerName);
-        const vaResponse = await provider.createBusinessVirtualAccount({
-            bvn: owner.bvn,
-            nin: owner.nin || "12345678901",
-            businessName: wallet.business_name,
-            customerIdentifier: `BIZ-${String(wallet.business_id).substring(0, 8)}`,
-            phoneNumber: owner.phone_number || "08000000000",
-            beneficiaryAccount: wallet.beneficiary_account || "0000000000",
-        } as any);
 
-        let vaNumber: string | null = null;
-        let bankCode = '058';
-        if (provider.name === 'flutterwave') {
-            if (vaResponse?.status === 'success' && vaResponse?.data?.account_number) {
-                vaNumber = String(vaResponse.data.account_number);
-                bankCode = vaResponse.data.bank_code || '058';
-            }
-        } else if (provider.name === 'monnify') {
-            if (vaResponse?.requestSuccessful) {
-                const accounts = vaResponse?.responseBody?.accounts;
-                vaNumber = accounts?.[0]?.accountNumber || null;
-                bankCode = accounts?.[0]?.bankCode || '058';
-            }
-        } else if (provider.name === 'squad') {
-            if (vaResponse?.success && vaResponse?.data) {
-                vaNumber = vaResponse.data.virtual_account_number;
-                bankCode = vaResponse.data.bank_code || '058';
-            }
-        }
-
-        if (!vaNumber) {
-            const errMsg = vaResponse?.responseMessage || vaResponse?.message || "Provider failed to recreate the virtual account";
-            return res.status(400).json({ success: false, error: errMsg });
-        }
-
-        await query(
-            `UPDATE wallets SET virtual_account_number = $1, bank_code = $2, account_name = $3, payment_provider = $4, updated_at = CURRENT_TIMESTAMP WHERE id = $5`,
-            [vaNumber, bankCode, wallet.business_name, provider.name, walletId],
-        );
+        const parsed = await regenWalletVaCore(wallet, provider);
+        const vaId = await persistRegeneratedVa(wallet, parsed, provider.name);
 
         res.json({
             success: true,
-            message: "Virtual account regenerated with the business name",
-            data: { wallet_id: walletId, account_number: vaNumber, bank_code: bankCode, account_name: wallet.business_name },
+            message: wallet.business_id
+                ? "Business virtual account regenerated on the active provider"
+                : "Personal virtual account regenerated on the active provider",
+            data: {
+                wallet_id: wallet.id,
+                va_id: vaId,
+                account_number: parsed.account_number,
+                bank_code: parsed.bank_code,
+                account_name: parsed.account_name,
+                provider: provider.name,
+            },
         });
     } catch (error: any) {
+        if (error?.statusCode) {
+            return res.status(error.statusCode).json({ success: false, error: error.message });
+        }
         res.status(500).json({ success: false, error: error.message || "Failed to regenerate virtual account" });
     }
 });
@@ -8890,10 +8872,198 @@ async function performUserWalletAdjust(actorAdminId: string, p: any) {
   return { reference, walletId, direction, currency: wallet.currency || "NGN", amount, balanceBefore, balanceAfter };
 }
 
+/**
+ * SHARED VA-REGENERATION CORE — used by the direct single-regenerate endpoint,
+ * the maker-checker bulk executor and the personal/business flows alike.
+ *
+ * `regenWalletVaCore` calls the provider (business-name flow for business
+ * wallets, verified-KYC identity flow for personal wallets) and returns the
+ * parsed account details. `persistRegeneratedVa` writes the result onto the
+ * wallet's virtual_accounts row (any old provider — the row is RE-PINNED to
+ * the new provider) and mirrors it on the wallet row.
+ */
+type RegenVaResult = { account_number: string; bank_code: string; account_name: string; response: any };
+
+async function regenWalletVaCore(wallet: any, provider: { name: string } & Record<string, any>): Promise<RegenVaResult> {
+  if (wallet.business_id) {
+    const ownerRes = await query(
+      `SELECT id, bvn, nin, phone_number FROM users WHERE business_id = $1 AND role IN ('owner','admin') ORDER BY CASE WHEN role = 'owner' THEN 0 ELSE 1 END LIMIT 1`,
+      [wallet.business_id],
+    );
+    const owner = ownerRes.rows[0];
+    if (!owner?.bvn) {
+      const err: any = new Error("Business owner has no BVN on file");
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const vaResponse: any = await provider.createBusinessVirtualAccount({
+      bvn: owner.bvn,
+      nin: owner.nin || "12345678901",
+      businessName: wallet.business_name,
+      customerIdentifier: `BIZ-${String(wallet.business_id).substring(0, 8)}`,
+      phoneNumber: owner.phone_number || "08000000000",
+      beneficiaryAccount: wallet.beneficiary_account || "0000000000",
+    } as any);
+
+    let vaNumber: string | null = null;
+    let bankCode = '058';
+    if (provider.name === 'flutterwave') {
+      if (vaResponse?.status === 'success' && vaResponse?.data?.account_number) {
+        vaNumber = String(vaResponse.data.account_number);
+        bankCode = vaResponse.data.bank_code || '058';
+      }
+    } else if (provider.name === 'monnify') {
+      if (vaResponse?.requestSuccessful) {
+        const accounts = vaResponse?.responseBody?.accounts;
+        vaNumber = accounts?.[0]?.accountNumber || null;
+        bankCode = accounts?.[0]?.bankCode || '058';
+      }
+    } else if (provider.name === 'squad') {
+      if (vaResponse?.success && vaResponse?.data) {
+        vaNumber = vaResponse.data.virtual_account_number;
+        bankCode = vaResponse.data.bank_code || '058';
+      }
+    }
+    if (!vaNumber) {
+      const errMsg = vaResponse?.responseMessage || vaResponse?.message || "Provider failed to recreate the virtual account";
+      const err: any = new Error(errMsg);
+      err.statusCode = 400;
+      err.providerResponse = vaResponse;
+      throw err;
+    }
+    return { account_number: vaNumber, bank_code: bankCode, account_name: wallet.business_name, response: vaResponse };
+  }
+
+  // ---- PERSONAL wallet: rebuild the VA from the owner's verified KYC identity
+  if (!wallet.user_id) {
+    const err: any = new Error("Wallet has neither a user nor a business owner");
+    err.statusCode = 400;
+    throw err;
+  }
+  const userRes = await query(
+    `SELECT id, name, email, bvn, nin, kyc_data, phone_number FROM users WHERE id = $1`,
+    [wallet.user_id],
+  );
+  const user = userRes.rows[0];
+  if (!user) {
+    const err: any = new Error("Wallet owner not found");
+    err.statusCode = 404;
+    throw err;
+  }
+  if (!user.bvn && !user.nin) {
+    const err: any = new Error("Wallet owner has no BVN/NIN on file (KYC required before a virtual account can be regenerated)");
+    err.statusCode = 400;
+    throw err;
+  }
+
+  // Mirror the personal VA builder in wallet.ts: the KYC identity mapping
+  // carries the REAL BVN/NIN record names / DOB / address, not the display name.
+  const { kycIdentity } = await import("../features/personal/kyc-identity");
+  const identity = kycIdentity(user);
+  const vaDob = identity.dob ? identity.dob.split("-").reverse().join("/") : "01/01/1990";
+  const vaGender = String(identity.gender || "").toLowerCase();
+  const displayName = String(user.name || "").trim();
+  const firstName = identity.firstName || displayName.split(" ")[0] || "Metroflow";
+  const lastName = identity.lastName || displayName.split(" ").slice(1).join(" ") || "Customer";
+
+  const vaData = {
+    firstName,
+    lastName,
+    // VA providers want the local trunk format ("0803…").
+    phoneNumber: identity.phoneLocal ? `0${identity.phoneLocal}` : (user.phone_number || "08000000000"),
+    dob: vaDob,
+    email: user.email,
+    bvn: user.bvn || "12345678901",
+    nin: user.nin || "12345678901",
+    gender: vaGender.startsWith("m") ? "1" : "2",
+    address: identity.address || "Lagos, Nigeria",
+    customerIdentifier: String(user.id),
+    beneficiaryAccount: wallet.beneficiary_account || "0000000000",
+  };
+  const vaResponse: any = await provider.createVirtualAccount(vaData);
+
+  let vaNumber: string | null = null;
+  let bankCode = '058';
+  let accountName = "";
+  if (provider.name === 'squad') {
+    if (vaResponse?.success && vaResponse?.data) {
+      vaNumber = vaResponse.data.virtual_account_number;
+      bankCode = vaResponse.data.bank_code || '058';
+      accountName = `${firstName} ${lastName}`.trim();
+    }
+  } else if (provider.name === 'flutterwave') {
+    if (vaResponse?.status === 'success' && vaResponse?.data?.account_number) {
+      vaNumber = String(vaResponse.data.account_number);
+      bankCode = vaResponse.data?.bank_code || '058';
+      accountName = `${firstName} ${lastName}`.trim();
+    }
+  } else if (provider.name === 'monnify') {
+    if (vaResponse?.requestSuccessful) {
+      const accounts = vaResponse?.responseBody?.accounts;
+      vaNumber = accounts?.[0]?.accountNumber || null;
+      bankCode = accounts?.[0]?.bankCode || '058';
+      accountName = vaResponse.responseBody?.accountName || `${firstName} ${lastName}`.trim();
+    }
+  }
+  if (!vaNumber) {
+    const errMsg = vaResponse?.responseMessage || vaResponse?.message || "Provider failed to recreate the virtual account";
+    const err: any = new Error(errMsg);
+    err.statusCode = 400;
+    err.providerResponse = vaResponse;
+    throw err;
+  }
+  return { account_number: vaNumber, bank_code: bankCode, account_name: accountName || displayName, response: vaResponse };
+}
+
+async function persistRegeneratedVa(wallet: any, parsed: RegenVaResult, providerName: string): Promise<string> {
+  // The wallet keeps ONE current VA: re-pin its existing virtual_accounts row
+  // (whatever the old provider was) to the new provider/number, or insert the
+  // first row if none exists yet.
+  const existingVa = await query(
+    `SELECT id FROM virtual_accounts WHERE wallet_id = $1 ORDER BY created_at DESC LIMIT 1`,
+    [wallet.id],
+  );
+  let vaId: string;
+  if (existingVa.rows.length > 0) {
+    vaId = existingVa.rows[0].id;
+    await query(
+      `UPDATE virtual_accounts
+       SET virtual_account_number = $1, bank_code = $2, account_name = $3, payment_provider = $4,
+           customer_identifier = COALESCE(NULLIF($5, ''), customer_identifier),
+           provider_metadata = $6, is_active = true, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $7`,
+      [parsed.account_number, parsed.bank_code, parsed.account_name, providerName,
+       wallet.business_id ? `BIZ-${String(wallet.business_id).substring(0, 8)}` : String(wallet.user_id || ""),
+       JSON.stringify(parsed.response), vaId],
+    );
+  } else {
+    const inserted = await query(
+      `INSERT INTO virtual_accounts (wallet_id, payment_provider, virtual_account_number, bank_code, account_name, customer_identifier, beneficiary_account, provider_metadata)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
+      [wallet.id, providerName, parsed.account_number, parsed.bank_code, parsed.account_name,
+       wallet.business_id ? `BIZ-${String(wallet.business_id).substring(0, 8)}` : String(wallet.user_id || ""),
+       wallet.beneficiary_account || "0000000000", JSON.stringify(parsed.response)],
+    );
+    vaId = inserted.rows[0].id;
+  }
+  await query(
+    `UPDATE wallets SET virtual_account_number = $1, bank_code = $2, account_name = $3, payment_provider = $4, updated_at = CURRENT_TIMESTAMP WHERE id = $5`,
+    [parsed.account_number, parsed.bank_code, parsed.account_name, providerName, wallet.id],
+  );
+  return vaId;
+}
+
 async function resolveBulkRegenWallets(p: any): Promise<string[]> {
   if (Array.isArray(p.walletIds) && p.walletIds.length > 0) return p.walletIds.map(String);
   if (p.all) {
-    const r = await query(`SELECT id FROM wallets WHERE business_id IS NOT NULL ORDER BY created_at DESC`);
+    // "All" means every wallet that actually HAS a virtual account — personal
+    // AND business — so a bulk regeneration covers the whole customer base.
+    const r = await query(
+      `SELECT DISTINCT w.id FROM wallets w
+       WHERE w.business_id IS NOT NULL OR EXISTS (SELECT 1 FROM virtual_accounts va WHERE va.wallet_id = w.id)
+       ORDER BY w.id`,
+    );
     return r.rows.map((row: any) => row.id);
   }
   if (p.businessId) {
@@ -8901,8 +9071,12 @@ async function resolveBulkRegenWallets(p: any): Promise<string[]> {
     return r.rows.map((row: any) => row.id);
   }
   if (p.userId) {
+    // Personal + business wallets of the user (a personal-only user has
+    // business_id NULL on the wallet, so resolve through the user row).
     const r = await query(
-      `SELECT id FROM wallets WHERE business_id IN (SELECT business_id FROM users WHERE id = $1)`,
+      `SELECT id FROM wallets
+       WHERE user_id = $1
+          OR business_id IN (SELECT business_id FROM users WHERE id = $1 AND business_id IS NOT NULL)`,
       [p.userId],
     );
     return r.rows.map((row: any) => row.id);
@@ -8910,79 +9084,25 @@ async function resolveBulkRegenWallets(p: any): Promise<string[]> {
   return [];
 }
 
-/** Regenerate ONE business wallet's VA on the given provider. Shared by the
- * executor; mirrors the envelope parsing used by the direct endpoints. */
+/** Regenerate ONE wallet's VA on the given provider — PERSONAL and BUSINESS
+ * wallets both. Shared by the maker-checker bulk executor. */
 async function regenerateWalletVaOnProvider(walletId: string, providerName: string | undefined): Promise<{ success: boolean; wallet_id: string; business?: string; account_number?: string; bank_code?: string; provider?: string; error?: string }> {
   const walletRes = await query(
-    `SELECT w.*, b.name AS business_name FROM wallets w JOIN businesses b ON b.id = w.business_id WHERE w.id = $1`,
+    `SELECT w.*, b.name AS business_name FROM wallets w LEFT JOIN businesses b ON b.id = w.business_id WHERE w.id = $1`,
     [walletId],
   );
   if (walletRes.rows.length === 0) return { success: false, wallet_id: walletId, error: "Wallet not found" };
   const wallet = walletRes.rows[0];
 
-  const ownerRes = await query(
-    `SELECT id, bvn, nin, phone_number FROM users WHERE business_id = $1 AND role IN ('owner','admin') ORDER BY CASE WHEN role = 'owner' THEN 0 ELSE 1 END LIMIT 1`,
-    [wallet.business_id],
-  );
-  const owner = ownerRes.rows[0];
-  if (!owner?.bvn) return { success: false, wallet_id: walletId, business: wallet.business_name, error: "No owner/admin BVN on file" };
-
   const { getProvider } = await import("../services/providers/factory");
   const provider = getProvider(providerName || undefined);
-  const vaResponse: any = await provider.createBusinessVirtualAccount({
-    bvn: owner.bvn,
-    nin: owner.nin || "12345678901",
-    businessName: wallet.business_name,
-    customerIdentifier: `BIZ-${String(wallet.business_id).substring(0, 8)}`,
-    phoneNumber: owner.phone_number || "08000000000",
-    beneficiaryAccount: wallet.beneficiary_account || "0000000000",
-  } as any);
-
-  let vaNumber: string | null = null;
-  let bankCode = '058';
-  if (provider.name === 'flutterwave') {
-    if (vaResponse?.status === 'success' && vaResponse?.data?.account_number) {
-      vaNumber = String(vaResponse.data.account_number);
-      bankCode = vaResponse.data.bank_code || '058';
-    }
-  } else if (provider.name === 'monnify') {
-    if (vaResponse?.requestSuccessful) {
-      const accounts = vaResponse?.responseBody?.accounts;
-      vaNumber = accounts?.[0]?.accountNumber || null;
-      bankCode = accounts?.[0]?.bankCode || '058';
-    }
-  } else if (provider.name === 'squad') {
-    if (vaResponse?.success && vaResponse?.data) {
-      vaNumber = vaResponse.data.virtual_account_number;
-      bankCode = vaResponse.data.bank_code || '058';
-    }
+  try {
+    const parsed = await regenWalletVaCore(wallet, provider);
+    await persistRegeneratedVa(wallet, parsed, provider.name);
+    return { success: true, wallet_id: walletId, business: wallet.business_name || undefined, account_number: parsed.account_number, bank_code: parsed.bank_code, provider: provider.name };
+  } catch (e: any) {
+    return { success: false, wallet_id: walletId, business: wallet.business_name || undefined, error: e?.message || "Regeneration failed" };
   }
-  if (!vaNumber) {
-    const errMsg = vaResponse?.responseMessage || vaResponse?.message || "Provider failed to recreate the virtual account";
-    return { success: false, wallet_id: walletId, business: wallet.business_name, error: errMsg };
-  }
-
-  await query(
-    `UPDATE wallets SET virtual_account_number = $1, bank_code = $2, account_name = $3, payment_provider = $4, updated_at = CURRENT_TIMESTAMP WHERE id = $5`,
-    [vaNumber, bankCode, wallet.business_name, provider.name, walletId],
-  );
-  const existingVa = await query(
-    `SELECT id FROM virtual_accounts WHERE wallet_id = $1 AND payment_provider = $2`,
-    [walletId, provider.name],
-  );
-  if (existingVa.rows.length > 0) {
-    await query(
-      `UPDATE virtual_accounts SET virtual_account_number = $1, bank_code = $2, account_name = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $4`,
-      [vaNumber, bankCode, wallet.business_name, existingVa.rows[0].id],
-    );
-  } else {
-    await query(
-      `INSERT INTO virtual_accounts (wallet_id, payment_provider, virtual_account_number, bank_code, account_name, customer_identifier, beneficiary_account, provider_metadata)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-      [walletId, provider.name, vaNumber, bankCode, wallet.business_name, `BIZ-${String(wallet.business_id).substring(0, 8)}`, wallet.beneficiary_account || "0000000000", JSON.stringify(vaResponse)],
-    );
-  }
-  return { success: true, wallet_id: walletId, business: wallet.business_name, account_number: vaNumber, bank_code: bankCode, provider: provider.name };
 }
 
 async function performVaRegenerateBulk(actorAdminId: string, p: any) {
@@ -9308,7 +9428,9 @@ protectedRouter.post("/virtual-accounts/:vaId/delete", requirePermission('manage
 // ---------------------------------------------------------------------------
 protectedRouter.get("/virtual-accounts/:vaId", requirePermission('manage_finance'), async (req: AuthenticatedAdminRequest, res) => {
     try {
-        const vaRes = await query(
+        // Accept either the virtual_accounts row id or the owning wallet id —
+        // the direct single-regenerate endpoint takes both, so detail should too.
+        let vaRes = await query(
             `SELECT va.*, w.balance AS wallet_balance, w.currency AS wallet_currency, w.wallet_type,
                     w.user_id AS wallet_user_id, w.business_id AS wallet_business_id,
                     u.name AS user_name, u.email AS user_email, u.phone_number AS user_phone,
@@ -9320,6 +9442,21 @@ protectedRouter.get("/virtual-accounts/:vaId", requirePermission('manage_finance
              WHERE va.id = $1 LIMIT 1`,
             [req.params.vaId],
         );
+        if (vaRes.rows.length === 0) {
+            vaRes = await query(
+                `SELECT va.*, w.balance AS wallet_balance, w.currency AS wallet_currency, w.wallet_type,
+                        w.user_id AS wallet_user_id, w.business_id AS wallet_business_id,
+                        u.name AS user_name, u.email AS user_email, u.phone_number AS user_phone,
+                        b.name AS business_name, b.id AS business_id
+                 FROM virtual_accounts va
+                 LEFT JOIN wallets w ON w.id = va.wallet_id
+                 LEFT JOIN users u ON u.id = w.user_id
+                 LEFT JOIN businesses b ON b.id = w.business_id
+                 WHERE va.wallet_id = $1
+                 ORDER BY va.created_at DESC LIMIT 1`,
+                [req.params.vaId],
+            );
+        }
         const va = vaRes.rows[0];
         if (!va) {
             return res.status(404).json({ success: false, error: "Virtual account not found" });

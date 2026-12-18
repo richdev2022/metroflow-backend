@@ -1487,6 +1487,115 @@ router.get("/buy/:reference/codes", authenticateToken, checkSubscriptionStatus, 
 });
 
 /**
+ * Settle ONE buy order from its provider's live state — shared by the
+ * user-facing "reconfirm status" endpoint (POST /buy/:reference/sync) and
+ * usable from the sweeps. Completing credits nothing (the wallet was charged
+ * up-front; codes are fetched), failing refunds the charged amount.
+ */
+export async function settleBuyOrderFromProvider(orderId: string): Promise<{ updated: boolean; status: string; codes?: any }> {
+  const r = await query(`SELECT * FROM giftcard_buy_orders WHERE id = $1`, [orderId]);
+  const order = r.rows[0];
+  if (!order) return { updated: false, status: "pending" };
+  if (order.status === "completed" || order.status === "failed") return { updated: false, status: order.status };
+  if (!order.provider_reference) return { updated: false, status: order.status };
+
+  if ((order.provider || "prestmit") === "sogo") {
+    if (sogo.isSogoSandbox()) return { updated: false, status: order.status };
+    const remote = await sogo.getTransaction(order.provider_reference).catch(() => null);
+    if (!remote) return { updated: false, status: order.status };
+    const status = sogo.sogoStatus(remote?.transaction || remote);
+    const codes = remote?.gift_card_codes || remote?.codes || null;
+    if (status === "completed" || codes) {
+      await query(
+        `UPDATE giftcard_buy_orders SET status = 'completed', card_codes = COALESCE($2::jsonb, card_codes), settled_at = CURRENT_TIMESTAMP, provider_response = $3::jsonb, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+        [order.id, codes ? JSON.stringify(codes) : null, JSON.stringify(remote)],
+      );
+      return { updated: true, status: "completed", codes: codes || order.card_codes };
+    }
+    if (["refunded", "cancelled", "failed"].includes(status) && order.status !== "failed") {
+      await creditWallet(order.wallet_id, Number(order.total_charged));
+      await insertTransaction({
+        userId: order.user_id, businessId: order.business_id, walletId: order.wallet_id,
+        reference: `${order.reference}-REFUND`, type: "credit", transactionType: "giftcard_buy_refund",
+        amount: Number(order.total_charged), currency: order.currency,
+        description: "Refund — gift card order failed",
+      });
+      await query(
+        `UPDATE giftcard_buy_orders SET status = 'failed', failure_reason = $2, refunded_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+        [order.id, String(remote?.failure_reason || status).slice(0, 500)],
+      );
+      return { updated: true, status: "failed" };
+    }
+    return { updated: false, status: order.status };
+  }
+
+  // ---- PRESTMIT (default): buy history is the source of truth -------------
+  const history = await prestmit.buyHistory({ referenceOrID: order.provider_reference });
+  const match = Array.isArray(history) ? history.find((t: any) => String(t.reference) === String(order.provider_reference)) : null;
+  if (!match) return { updated: false, status: order.status };
+  const status = String(match.status || "").toUpperCase();
+  if (status === "COMPLETED" || status === "SUCCESS") {
+    let codes: any = null;
+    try {
+      const remote = await prestmit.fetchCardCodes(order.provider_reference);
+      codes = remote?.cardCodes || remote?.codes || (Array.isArray(remote) ? remote : remote?.data || null) || null;
+    } catch { /* codes may not be ready yet */ }
+    await query(
+      `UPDATE giftcard_buy_orders SET status = 'completed', card_codes = COALESCE($2::jsonb, card_codes), settled_at = CURRENT_TIMESTAMP, provider_response = $3::jsonb, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+      [order.id, codes ? JSON.stringify(codes) : null, JSON.stringify(match)],
+    );
+    return { updated: true, status: "completed", codes: codes || order.card_codes };
+  }
+  if (["FAILED", "REJECTED", "REFUNDED", "CANCELLED"].includes(status) && order.status !== "failed") {
+    await creditWallet(order.wallet_id, Number(order.total_charged));
+    await insertTransaction({
+      userId: order.user_id, businessId: order.business_id, walletId: order.wallet_id,
+      reference: `${order.reference}-REFUND`, type: "credit", transactionType: "giftcard_buy_refund",
+      amount: Number(order.total_charged), currency: order.currency,
+      description: "Refund — gift card order failed (provider)",
+    });
+    await query(
+      `UPDATE giftcard_buy_orders SET status = 'failed', failure_reason = $2, refunded_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+      [order.id, String(match.rejectionReason || match.failure_reason || status).slice(0, 500)],
+    );
+    return { updated: true, status: "failed" };
+  }
+  return { updated: false, status: order.status };
+}
+
+/**
+ * POST /buy/:reference/sync — user-facing "Reconfirm status" CTA. Pulls the
+ * order's live state from the provider (Prestmit buy history / Sogo
+ * transactions) and settles completion or refund on the spot instead of
+ * waiting for the background sweep.
+ */
+router.post("/buy/:reference/sync", authenticateToken, checkSubscriptionStatus, async (req: AuthenticatedRequest, res) => {
+  try {
+    const row = await query(
+      `SELECT id, provider, status FROM giftcard_buy_orders WHERE (reference = $1 OR provider_reference = $1) AND user_id = $2`,
+      [req.params.reference, req.user!.userId],
+    );
+    if (!row.rows.length) return res.status(404).json({ success: false, error: "Order not found" });
+    const result = await settleBuyOrderFromProvider(row.rows[0].id);
+    const updated = await query(
+      `SELECT status, card_codes, failure_reason FROM giftcard_buy_orders WHERE id = $1`,
+      [row.rows[0].id],
+    );
+    res.json({
+      success: true,
+      data: {
+        updated: result.updated,
+        status: updated.rows[0]?.status || result.status,
+        card_codes: updated.rows[0]?.card_codes ?? undefined,
+        failure_reason: updated.rows[0]?.failure_reason ?? undefined,
+      },
+    });
+  } catch (e: any) {
+    res.status(502).json({ success: false, error: userSafeErr(prestmit.prestmitErr(e)) });
+  }
+});
+
+/**
  * Background sweep for SOGO giftcard orders (called from the index.ts
  * poller): settle sell trades (credit wallets on completion) and pull codes
  * for completed buy orders. Safe to run concurrently — every write is

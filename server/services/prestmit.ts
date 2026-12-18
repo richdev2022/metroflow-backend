@@ -122,10 +122,15 @@ export async function prestmitPinConfigured(): Promise<boolean> {
  * Prestmit enforces key/env pairing (a key_dev_ key is rejected by the live
  * host with 401 "Unauthenticated." and vice versa), so the prefix is the
  * most reliable signal for which base URL to use.
+ *
+ * Reads the CURRENT key (not the module-load snapshot): env can be injected
+ * after this module is first imported (ESM hoisting, test harnesses, env
+ * overrides) — a stale snapshot silently sends a dev key to the live host.
  */
 export function prestmitKeyKind(): "sandbox" | "live" | "unknown" {
-  if (API_KEY.startsWith("key_dev_")) return "sandbox";
-  if (API_KEY.startsWith("key_live_")) return "live";
+  const key = currentApiKey();
+  if (key.startsWith("key_dev_")) return "sandbox";
+  if (key.startsWith("key_live_")) return "live";
   return "unknown";
 }
 
@@ -135,13 +140,26 @@ export function prestmitBaseUrl(): string {
 }
 
 function resolveBaseUrl(): string {
-  // 1. Explicit override always wins (escape hatch).
-  const override = (process.env.PRESTMIT_BASE_URL || "").trim();
-  if (override) return override;
-  // 2. Key-prefix routing — Prestmit enforces key/env pairing, so a sandbox
-  //    key MUST hit dev-api and a live key MUST hit api. This auto-fixes the
-  //    "Unauthenticated." failure caused by a key/env mismatch in the env.
   const kind = prestmitKeyKind();
+  const override = (process.env.PRESTMIT_BASE_URL || "").trim();
+  // 1. Explicit override wins — UNLESS it contradicts the key prefix. Prestmit
+  //    enforces key/env pairing (a key_dev_ key against the live host answers
+  //    401 "Unauthenticated."), so the key prefix is authoritative for WHICH
+  //    environment we talk to. A stale deploy env pointing PRESTMIT_BASE_URL
+  //    at the live host while shipping a dev key must NOT win.
+  if (override) {
+    const overrideIsSandbox = override.includes("dev-api");
+    if (kind === "sandbox" && overrideIsSandbox) return override;
+    if (kind === "live" && !overrideIsSandbox) return override;
+    if (kind === "unknown") return override;
+    // Conflicting override — fall through to prefix routing (and log once).
+    console.warn(
+      `[prestmit] PRESTMIT_BASE_URL=${override} conflicts with a ${kind} key — routing by key prefix instead.`,
+    );
+  }
+  // 2. Key-prefix routing — a sandbox key MUST hit dev-api and a live key
+  //    MUST hit api. This auto-fixes the "Unauthenticated." failure caused by
+  //    a key/env mismatch in the env.
   if (kind === "sandbox") return SANDBOX_BASE;
   if (kind === "live") return LIVE_BASE;
   // 3. Legacy env switches (keys without a recognisable prefix).
@@ -150,8 +168,20 @@ function resolveBaseUrl(): string {
   return LIVE_BASE; // default: production
 }
 
+/**
+ * Only the API KEY is required. The API-Hash signature header is OPTIONAL on
+ * the partner endpoints (verified live: /lookup/* answers 200 with just
+ * API-KEY), and a missing secret must not take the whole Prestmit branch
+ * offline — that was the root cause of the empty sell-country picker.
+ */
 export function isPrestmitConfigured(): boolean {
-  return !!(currentApiKey() && currentApiSecret());
+  return !!currentApiKey();
+}
+
+/** API-Hash only when a secret exists — an HMAC of the key against an EMPTY
+ * secret is garbage, and Prestmit (rightly) rejects it. */
+function hasApiSecret(): boolean {
+  return !!currentApiSecret();
 }
 
 export function isPrestmitSandbox(): boolean {
@@ -185,7 +215,7 @@ export function prestmitErr(e: any): string {
 
 function client(): AxiosInstance {
   if (!isPrestmitConfigured()) {
-    throw new Error("Prestmit is not configured (PRESTMIT_API_KEY / PRESTMIT_API_SECRET)");
+    throw new Error("Prestmit is not configured (PRESTMIT_API_KEY)");
   }
   return axios.create({
     baseURL: resolveBaseUrl(),
@@ -202,7 +232,8 @@ function client(): AxiosInstance {
 // Signing helpers (mirror the official SDK exactly)
 // ---------------------------------------------------------------------------
 
-function apiHash(payload: string): string {
+function apiHash(payload: string): string | undefined {
+  if (!hasApiSecret()) return undefined;
   return crypto.createHmac("sha256", currentApiSecret()).update(payload, "utf8").digest("hex");
 }
 
@@ -230,7 +261,7 @@ export async function prestmitGet<T = any>(path: string, params: Record<string, 
   const qs = JSON.stringify(cleaned);
   const res = await client().get(path, {
     params: cleaned,
-    headers: { "API-Hash": apiHash(`${currentApiKey()}:${qs}`) },
+    headers: { ...(hasApiSecret() ? { "API-Hash": apiHash(`${currentApiKey()}:${qs}`) } : {}) },
   });
   return res?.data;
 }
@@ -239,7 +270,10 @@ export async function prestmitGet<T = any>(path: string, params: Record<string, 
 export async function prestmitPost<T = any>(path: string, body: Record<string, any> = {}): Promise<T> {
   const bodyStr = JSON.stringify(body ?? {});
   const res = await client().post(path, bodyStr, {
-    headers: { "Content-Type": "application/json", "API-Hash": apiHash(`${currentApiKey()}:${bodyStr}`) },
+    headers: {
+      "Content-Type": "application/json",
+      ...(hasApiSecret() ? { "API-Hash": apiHash(`${currentApiKey()}:${bodyStr}`) } : {}),
+    },
     timeout: 120_000,
     maxBodyLength: Infinity,
   });
@@ -249,7 +283,7 @@ export async function prestmitPost<T = any>(path: string, body: Record<string, a
 /** Signed DELETE. */
 export async function prestmitDelete<T = any>(path: string): Promise<T> {
   const res = await client().delete(path, {
-    headers: { "API-Hash": apiHash(`${currentApiKey()}:{}`) },
+    headers: { ...(hasApiSecret() ? { "API-Hash": apiHash(`${currentApiKey()}:{}`) } : {}) },
   });
   return res?.data;
 }
@@ -279,7 +313,7 @@ export async function prestmitPostMultipart<T = any>(
     headers: {
       "API-KEY": currentApiKey(),
       Accept: "application/json",
-      "API-Hash": apiHash(hashPayload),
+      ...(hasApiSecret() ? { "API-Hash": apiHash(hashPayload) } : {}),
       ...form.getHeaders(),
     },
     timeout: 120_000,
@@ -383,17 +417,34 @@ export async function sellSubcategories(params: Record<string, any> = {}): Promi
   return Array.isArray(d) ? d : [];
 }
 
-/** Country filters for the sell catalogue (flags, currencies). */
+/**
+ * Country filters for the sell catalogue (flags, currencies).
+ *
+ * The primary endpoint answers `{ success, countries: [...] }` — the COUNTRIES
+ * KEY must be read explicitly (the old `body?.data || body` unwrap coerced the
+ * envelope object to `[]`, so the sell country picker was always empty — the
+ * "country selection returns nothing" report).
+ */
 export async function sellCountries(): Promise<any[]> {
+  const rows = (d: any): any[] => {
+    if (Array.isArray(d)) return d;
+    // The combined filters endpoint ships countries as a code→label MAP
+    // ({ USA: "USA ($)", … }) — fan it back out into rows.
+    if (d && typeof d === "object") {
+      return Object.entries(d).map(([code, label]) => ({
+        code,
+        name: String(label ?? code).replace(/\s*\([^)]*\)\s*$/, "").trim() || code,
+      }));
+    }
+    return [];
+  };
   try {
     const body = await prestmitGet<any>("/lookup/sell-giftcard-countries");
-    const d = body?.data || body || [];
-    return Array.isArray(d) ? d : [];
+    return rows(body?.countries ?? body?.data ?? null);
   } catch {
     // Older accounts only expose the combined filters endpoint.
     const body = await prestmitGet<any>("/lookup/sell-giftcard-filters");
-    const d = body?.countries || body?.data || body || [];
-    return Array.isArray(d) ? d : [];
+    return rows(body?.countries ?? body?.data ?? null);
   }
 }
 

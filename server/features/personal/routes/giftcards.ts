@@ -232,6 +232,83 @@ const COUNTRY_NAME_TO_ISO: Record<string, string> = {
   BELGIUM: "BE", AUSTRIA: "AT", SWITZERLAND: "CH", "NEW ZEALAND": "NZ",
 };
 
+/** Prestmit SELL market codes (lookup/sell-giftcard-countries `code` values)
+ * → display names + the ISO-2 used for the flag emoji. */
+const PRESTMIT_SELL_COUNTRIES: Record<string, { label: string; iso2: string | null; currency: string | null }> = {
+  USA: { label: "United States", iso2: "US", currency: "USD" },
+  UK: { label: "United Kingdom", iso2: "GB", currency: "GBP" },
+  EURO: { label: "European Union", iso2: "EU", currency: "EUR" },
+  CANADA: { label: "Canada", iso2: "CA", currency: "CAD" },
+  OTHERS: { label: "Others", iso2: null, currency: null },
+};
+
+/** Name tokens → Prestmit market for rows whose `country` field is null.
+ * Prestmit only trades 5 markets (USA/UK/EURO/CANADA/OTHERS) but brands the
+ * rows with country names ("Germany Amazon Cash Receipt", "Australia eBay…"). */
+const PRESTMIT_NAME_TOKEN_MARKETS: Record<string, string> = {
+  // UK market
+  UK: "UK", BRITAIN: "UK", ENGLAND: "UK", "GREAT BRITAIN": "UK",
+  // EU market
+  EURO: "EURO", EUROPE: "EURO", EUROPEAN: "EURO", GERMANY: "EURO", FRANCE: "EURO",
+  SPAIN: "EURO", ITALY: "EURO", IRELAND: "EURO", NETHERLANDS: "EURO", BELGIUM: "EURO",
+  AUSTRIA: "EURO", FINLAND: "EURO", GREECE: "EURO", LUXEMBOURG: "EURO", PORTUGAL: "EURO",
+  SWEDEN: "EURO", DENMARK: "EURO", NORWAY: "EURO", SWITZERLAND: "EURO",
+  // Canada
+  CANADA: "CANADA", CANADIAN: "CANADA", CAD: "CANADA",
+  // Everything Prestmit files under "Others"
+  AUSTRALIA: "OTHERS", AUSTRALIAN: "OTHERS", AUD: "OTHERS", NZD: "OTHERS",
+  "NEW ZEALAND": "OTHERS", SINGAPORE: "OTHERS", UAE: "OTHERS", EMIRATES: "OTHERS",
+};
+
+/** The Prestmit country code for a sellable row. Live data populates
+ * `sellableGiftcards[].country` directly; the SANDBOX (and some accounts)
+ * ship it NULL with the market embedded in the product name
+ * ("USA Amazon Cash Receipt…", "Germany Amazon Cash Receipt"). Derive it from
+ * the name tokens so every catalog row carries a usable country — without
+ * this the sell country picker has nothing to filter on and the per-card
+ * country chips never render. */
+export function derivePrestmitSellCountry(row: any): string | null {
+  const raw = String(row?.country ?? "").trim().toUpperCase();
+  if (raw) {
+    if (PRESTMIT_SELL_COUNTRIES[raw]) return raw;
+    // Live may also answer ISO codes or full names — canonize both.
+    const iso = COUNTRY_NAME_TO_ISO[raw];
+    if (iso === "US") return "USA";
+    if (iso === "GB") return "UK";
+    if (iso === "CA") return "CANADA";
+    if (iso === "EU") return "EURO";
+    return raw;
+  }
+  const tokens = String(row?.name ?? "").toUpperCase().split(/[^A-Z]+/).filter(Boolean);
+  const tokenSet = new Set(tokens);
+  if (tokenSet.has("USA") || tokenSet.has("US")) return "USA";
+  // Whole-name markets ("NEW ZEALAND") need the joined string too.
+  const joined = ` ${tokens.join(" ")} `;
+  for (const [token, market] of Object.entries(PRESTMIT_NAME_TOKEN_MARKETS)) {
+    if (tokenSet.has(token) || joined.includes(` ${token} `)) return market;
+  }
+  return null; // genuinely unmarked — clients still show the card under every country
+}
+
+/** Prestmit sell-country row → the unified client shape
+ * { code, label, iso2, flag, currency, currency_symbol }. */
+export function normalizePrestmitSellCountry(c: any): any | null {
+  const code = String(c?.code || c?.iso3 || c?.iso2 || "").trim().toUpperCase();
+  if (!code) return null;
+  const known = PRESTMIT_SELL_COUNTRIES[code];
+  const cur = c?.currency && typeof c.currency === "object"
+    ? String(c.currency?.code || "").toUpperCase()
+    : String(c?.currency || "").toUpperCase() || null;
+  return {
+    code,
+    label: String(c?.name || known?.label || code),
+    iso2: String(c?.iso2 || known?.iso2 || "").toUpperCase() || null,
+    flag: c?.flag || (known?.iso2 ? known.iso2.replace(/./g, (ch) => String.fromCodePoint(0x1f1e6 + ch.charCodeAt(0) - 65)) : null),
+    currency: cur || known?.currency || null,
+    currency_symbol: c?.currency?.symbol || null,
+  };
+}
+
 /** Best-effort ISO-2 code from either a code ("US") or a display name. */
 function toCountryCode(raw: unknown): string | null {
   const v = String(raw ?? "").trim();
@@ -297,11 +374,16 @@ function normalizeSogoSellEntry(entry: any): any {
 
 /** Prestmit sellable rows → the SAME unified shape (aliases included). */
 function normalizePrestmitSellEntry(s: any, categoryName?: string | null): any {
-  const code = toCountryCode(s.country);
+  // Prestmit market code ("USA"/"UK"/"EURO"/"CANADA"/"OTHERS") — derived from
+  // the row's country field or its NAME when the API nulls the field. This is
+  // the value the sell country picker filters on, and the routing hint.
+  const code = derivePrestmitSellCountry(s);
+  const countryInfo = code ? PRESTMIT_SELL_COUNTRIES[code] : null;
   const form = String(s.form || "ecode").toLowerCase();
   const cardType = form.includes("physical") ? "physical" : "ecode";
   const rate = s.rate != null && Number.isFinite(Number(s.rate)) ? Number(s.rate) : null;
   const minimum = s.minimum != null && Number.isFinite(Number(s.minimum)) ? Number(s.minimum) : null;
+  const currency = String(s.currency || countryInfo?.currency || "USD").toUpperCase();
   return {
     id: String(s.id),
     provider: "prestmit",
@@ -309,9 +391,9 @@ function normalizePrestmitSellEntry(s: any, categoryName?: string | null): any {
     category_name: categoryName || s.category?.name || "Gift card",
     image: s.image || s.logo || s.logo_url || s.image_url || s.cardImage || s.picture || null,
     country_code: code,
-    country_label: code ? null : (s.country ? String(s.country) : null),
-    currency: String(s.currency || "USD").toUpperCase(),
-    countries: code ? [{ code, label: String(s.country || code), currency: String(s.currency || "USD").toUpperCase() }] : [],
+    country_label: countryInfo?.label || null,
+    currency,
+    countries: code ? [{ code, label: countryInfo?.label || code, currency }] : [],
     card_types: [cardType],
     sub_types: [],
     min_amount: minimum,
@@ -463,14 +545,47 @@ router.get("/sell/countries", authenticateToken, async (_req, res) => {
         for (const brand of catalog || []) {
           for (const c of brand.countries || []) {
             if (c?.code && !seen.has(String(c.code))) {
-              seen.set(String(c.code), { code: c.code, label: c.label || c.code, currency: c.currency || null });
+              const iso2 = String(c.code).toUpperCase();
+              seen.set(String(c.code), {
+                code: c.code,
+                label: c.label || c.code,
+                iso2,
+                flag: /^[A-Z]{2}$/.test(iso2) ? iso2.replace(/./g, (ch) => String.fromCodePoint(0x1f1e6 + ch.charCodeAt(0) - 65)) : null,
+                currency: c.currency || null,
+                currency_symbol: null,
+              });
             }
           }
         }
         return res.json({ success: true, provider, countries: Array.from(seen.values()) });
       }
-      const countries = await prestmit.sellCountries();
-      return res.json({ success: true, provider, countries });
+      // Prestmit — normalized to the SAME unified shape the sogo branch
+      // returns (code/label/iso2/flag/currency) so web + mobile render one
+      // component for either provider.
+      const raw = await prestmit.sellCountries();
+      const countries = raw.map(normalizePrestmitSellCountry).filter(Boolean);
+      if (countries.length) {
+        return res.json({ success: true, provider, countries });
+      }
+      // Fallback: derive the country list from the sell catalogue itself —
+      // the picker must never render empty while cards are sellable.
+      const data = await prestmit.sellRateCalculatorData().catch(() => null);
+      const byCode = new Map<string, any>();
+      for (const s of data?.sellableGiftcards || []) {
+        const code = derivePrestmitSellCountry(s);
+        if (code && !byCode.has(code)) {
+          const info = PRESTMIT_SELL_COUNTRIES[code];
+          byCode.set(code, {
+            code,
+            label: info?.label || code,
+            iso2: info?.iso2 || null,
+            flag: info?.iso2 ? info.iso2.replace(/./g, (ch) => String.fromCodePoint(0x1f1e6 + ch.charCodeAt(0) - 65)) : null,
+            currency: info?.currency || null,
+            currency_symbol: null,
+          });
+        }
+      }
+      return res.json({ success: true, provider, countries: Array.from(byCode.values()) });
     } catch (e: any) {
       lastError = e;
       await noteLookup(provider, "sell", false, e?.message);

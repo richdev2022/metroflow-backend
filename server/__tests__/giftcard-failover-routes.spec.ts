@@ -225,7 +225,11 @@ describe("GET /giftcards/sell/catalog — provider failover", () => {
     expect(card.rate_ngn).toBe(900);
     expect(card.rate).toBe(900);
     expect(card.minimum).toBe(10);
-    expect(card.country_code).toBe("US");
+    // Sell rows carry the PRESTMIT MARKET code ("USA"/"UK"/"EURO"/"CANADA"/
+    // "OTHERS") — the value the sell-country picker filters on — not ISO-2.
+    expect(card.country_code).toBe("USA");
+    expect(card.country_label).toBe("United States");
+    expect(card.countries[0]).toMatchObject({ code: "USA", currency: "USD" });
     expect(card.card_types).toContain("ecode");
   });
 

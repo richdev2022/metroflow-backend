@@ -36,7 +36,8 @@ import { maybeApplyRoundUp } from "./roundup";
  *   GET  /giftcards/sell/history                  → my sell trades
  *   POST /giftcards/sell            (multipart)   → REAL sell trade → Prestmit review
  *   POST /giftcards/sell/:reference/sync          → poll Prestmit; settle or reject
- *   GET  /giftcards/buy/catalog                   → buyable catalog (paginated, searchable)
+ *   GET  /giftcards/buy/catalog                   → buyable catalog (search + region/currency/category/status filters + sort + pagination; each card carries an availability label probed via check-availability)
+ *   POST /giftcards/buy/check-availability        → stock check for one SKU+amount+quantity (Prestmit check-availability passthrough)
  *   GET  /giftcards/buy/currencies                → currency filter for the catalog
  *   POST /giftcards/buy/calculate                 → payment calc + stock check
  *   POST /giftcards/buy                           → REAL purchase (debits wallet)
@@ -1049,13 +1050,202 @@ router.post("/sell/:reference/sync", authenticateToken, checkSubscriptionStatus,
 // ---------------------------------------------------------------------------
 // BUY
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// BUY — catalog pipeline (search / filters / status / sort / pagination) +
+// availability probes. Prestmit only LISTS active cards (inactive/delisted
+// cards are excluded upstream), but an individual card at a given amount can
+// still be OUT OF STOCK — POST /giftcard-trade/buy/check-availability answers
+// that per SKU+price+quantity.
+// ---------------------------------------------------------------------------
+
+type BuyAvailability = "available" | "pre_order" | "out_of_stock" | "unknown";
+
+/** In-memory availability cache — key `${provider}:${sku}:${price}:${qty}`.
+ *  Stock moves slowly; 2 minutes keeps label traffic cheap without lying. */
+const AVAILABILITY_TTL_MS = 120_000;
+const availabilityCache = new Map<string, { at: number; value: BuyAvailability }>();
+
+async function probeBuyAvailability(provider: RealProvider, sku: string | number, price: number, qty = 1): Promise<BuyAvailability> {
+  const key = `${provider}:${String(sku)}:${Number(price)}:${Number(qty)}`;
+  const hit = availabilityCache.get(key);
+  if (hit && Date.now() - hit.at < AVAILABILITY_TTL_MS) return hit.value;
+  let value: BuyAvailability;
+  try {
+    if (provider === "sogo") {
+      // Sogo exposes no stock endpoint — a listed product that still prices
+      // is treated as available (its order step stays authoritative).
+      await sogo.giftcardBuyCalculate(Number(sku), price, qty);
+      value = "available";
+    } else {
+      const ok = await prestmit.buyCheckAvailability(Number(sku), price, qty);
+      value = ok === false ? "out_of_stock" : "available";
+    }
+  } catch {
+    value = "unknown";
+  }
+  availabilityCache.set(key, { at: Date.now(), value });
+  if (availabilityCache.size > 4000) {
+    for (const k of Array.from(availabilityCache.keys()).slice(0, 1500)) availabilityCache.delete(k);
+  }
+  return value;
+}
+
+const PROBE_CONCURRENCY = 6;
+/** Hard cap on upstream availability calls per catalog request. */
+const PROBE_LIMIT = 120;
+
+/** Probe a bounded set of cards at their MINIMUM price (qty 1) with limited
+ *  concurrency — this drives the product-level stock label. The exact
+ *  amount a user is about to buy is re-checked by POST /buy/check-availability
+ *  and the calculate quote. */
+async function probeBuyAvailabilityBatch(cards: BuyCatalogEntry[]): Promise<void> {
+  const targets = cards.filter((c) => c && c.sku != null).slice(0, PROBE_LIMIT);
+  let idx = 0;
+  const workers = Array.from({ length: Math.min(PROBE_CONCURRENCY, targets.length) }, async () => {
+    while (idx < targets.length) {
+      const i = idx++;
+      const c = targets[i];
+      c.availability = await probeBuyAvailability("prestmit", c.sku, Number(c.min_price) > 0 ? Number(c.min_price) : 1, 1);
+    }
+  });
+  await Promise.all(workers);
+}
+
+interface BuyCatalogEntry { [k: string]: any }
+
+/** Full buyable catalog (normalized), cached 5 min — the catalog is small
+ *  (≤ a few hundred cards), and serving search/sort/filter/pagination
+ *  locally gives EXACT totals for every filter combination. The first page
+ *  fetch is allowed to THROW so the failover chain can move providers. */
+const BUY_CATALOG_TTL_MS = 300_000;
+let prestmitBuyCatalogCache: { at: number; cards: BuyCatalogEntry[] } | null = null;
+
+/** Test/ops hook — clears the buy catalog + availability caches so the next
+ *  request refetches from the provider. */
+export function resetBuyCatalogCaches(): void {
+  prestmitBuyCatalogCache = null;
+  availabilityCache.clear();
+}
+
+async function loadPrestmitBuyCatalog(): Promise<BuyCatalogEntry[]> {
+  if (prestmitBuyCatalogCache && Date.now() - prestmitBuyCatalogCache.at < BUY_CATALOG_TTL_MS) {
+    return prestmitBuyCatalogCache.cards;
+  }
+  const cards: BuyCatalogEntry[] = [];
+  const seen = new Set<string>();
+  let firstPageError: any = null;
+  for (let p = 1; p <= 12; p++) {                       // 12 × 25 = 300 cards max
+    let rawList: any[] = [];
+    let lastPage = p;
+    try {
+      const pageData = await prestmit.fetchBuyableGiftcards({ page: p, perPage: 25 });
+      rawList = pageData?.data || pageData?.availableGiftCards || [];
+      lastPage = Number(pageData?.meta?.last_page || 1);
+    } catch (e: any) {
+      if (p === 1) { firstPageError = e; break; }       // page 1 failed → failover
+      break;                                            // partial catalog beats none
+    }
+    for (const c of rawList || []) {
+      const sku = c?.sku != null ? String(c.sku) : "";
+      if (!sku || seen.has(sku)) continue;
+      seen.add(sku);
+      cards.push({
+        sku: Number.isFinite(Number(c.sku)) ? Number(c.sku) : sku,
+        provider: "prestmit",
+        upc: c.upc ?? null,
+        title: String(c.title || `Gift card ${sku}`),
+        description: c.description || null,
+        image: c.imageUrl || c.image || c.logo || c.logo_url || c.image_url || c.picture || null,
+        min_price: Number(c.minPrice ?? 0),
+        max_price: Number(c.maxPrice ?? 0),
+        currency: c.currency?.code || null,
+        currency_symbol: c.currency?.symbol || null,
+        categories: (c.categories || []).map((x: any) => String(x?.name || "")).filter(Boolean),
+        regions: (c.regions || [])
+          .map((x: any) => ({ name: String(x?.name || ""), code: String(x?.code || "").toUpperCase() }))
+          .filter((r: any) => r.code),
+        pre_order: !!c.preOrder,
+        availability: "unknown" as BuyAvailability,
+      });
+    }
+    if (p >= lastPage) break;
+  }
+  if (!cards.length) throw firstPageError || new Error("Prestmit buy catalog is empty");
+  prestmitBuyCatalogCache = { at: Date.now(), cards };
+  return cards;
+}
+
+/** One catalog pipeline for BOTH providers: filter → availability →
+ *  status filter → sort → paginate. */
+async function buildBuyCatalogPage(provider: RealProvider, allCards: BuyCatalogEntry[], req: any) {
+  const search = String(req.query.search || "").trim().toLowerCase();
+  const cc = String(req.query.countryCode || "").trim().toUpperCase();
+  const cur = String(req.query.currencyCode || "").trim().toUpperCase();
+  // A 2-char code is a REGION (US, GB…), a 3-char code is a CURRENCY
+  // (USD, NGN…) — the step-1 country picker sends region codes, which the
+  // old code forwarded to Prestmit as currencyCode (silently ignored there).
+  const region = /^[A-Z]{2}$/.test(cc) ? cc : "";
+  const currency = /^[A-Z]{3}$/.test(cur) ? cur : /^[A-Z]{3}$/.test(cc) ? cc : "";
+  const category = String(req.query.category || "").trim().toLowerCase();
+  const status = String(req.query.status || "all").trim().toLowerCase();   // all|available|out_of_stock|pre_order
+  const sort = String(req.query.sort || "default").trim().toLowerCase();   // default|title_asc|title_desc|price_asc|price_desc
+  const page = Math.max(1, Number(req.query.page) || 1);
+  const perPage = Math.min(Math.max(Number(req.query.perPage) || 25, 1), 50);
+
+  let rows = allCards;
+  if (search) {
+    rows = rows.filter((c) =>
+      String(c.title || "").toLowerCase().includes(search)
+      || String(c.brand || "").toLowerCase().includes(search)
+      || (c.categories || []).some((x: string) => String(x || "").toLowerCase().includes(search))
+      || (c.regions || []).some((r: any) => String(r?.name || "").toLowerCase().includes(search)));
+  }
+  if (region) rows = rows.filter((c) => (c.regions || []).some((r: any) => String(r?.code || "").toUpperCase() === region));
+  if (currency) rows = rows.filter((c) => String(c.currency || "").toUpperCase() === currency);
+  if (category) rows = rows.filter((c) => (c.categories || []).some((x: string) => String(x || "").toLowerCase().includes(category)));
+
+  // Availability labels — Prestmit: probe each filtered card at its minimum
+  // price (cached); Sogo: listed ⇒ available.
+  if (provider === "prestmit") await probeBuyAvailabilityBatch(rows);
+  else for (const c of rows) c.availability = "available";
+
+  // Status filter (pre-order cards are orderable ⇒ they count as available).
+  if (status === "pre_order") rows = rows.filter((c) => !!c.pre_order);
+  else if (status === "available") rows = rows.filter((c) => !!c.pre_order || c.availability !== "out_of_stock");
+  else if (status === "out_of_stock") rows = rows.filter((c) => !c.pre_order && c.availability === "out_of_stock");
+
+  const sorted = [...rows];
+  if (sort === "title_asc") sorted.sort((a, b) => String(a.title || "").localeCompare(String(b.title || "")));
+  else if (sort === "title_desc") sorted.sort((a, b) => String(b.title || "").localeCompare(String(a.title || "")));
+  else if (sort === "price_asc") sorted.sort((a, b) => Number(a.min_price || 0) - Number(b.min_price || 0));
+  else if (sort === "price_desc") sorted.sort((a, b) => Number(b.min_price || 0) - Number(a.min_price || 0));
+
+  const total = sorted.length;
+  const totalPages = Math.max(1, Math.ceil(total / perPage));
+  const safePage = Math.min(page, totalPages);
+  const start = (safePage - 1) * perPage;
+  return {
+    cards: sorted.slice(start, start + perPage),
+    page: safePage,
+    perPage,
+    total,
+    totalPages,
+    from: total ? start + 1 : null,
+    to: Math.min(start + perPage, total),
+    applied: {
+      search: search || null,
+      country_code: region || null,
+      currency_code: currency || null,
+      category: category || null,
+      status,
+      sort,
+    },
+  };
+}
+
 router.get("/buy/catalog", authenticateToken, checkSubscriptionStatus, async (req, res) => {
   try {
     if (!(await assertPersonalService(res, "giftcards"))) return;
-    const page = Math.max(1, Number(req.query.page) || 1);
-    const perPage = Math.min(Math.max(Number(req.query.perPage) || 25, 1), 25);
-    const search = String(req.query.search || "").trim().toLowerCase();
-    const countryFilter = String(req.query.countryCode || req.query.currencyCode || "").trim().toUpperCase();
     const chain = await lookupChain("buy");
     let lastError: any = null;
 
@@ -1063,20 +1253,18 @@ router.get("/buy/catalog", authenticateToken, checkSubscriptionStatus, async (re
       try {
         if (provider === "sogo") {
           const started = Date.now();
-          // Sogo REQUIRES country_code on /buy/products — fan out across the
-          // country list (bounded) when no filter is supplied, then merge.
+          // Sogo REQUIRES country_code on /buy/products — pass the picked
+          // region (the pipeline filters regions locally as well); search is
+          // ALSO applied server-side by sogo AND re-applied locally so the
+          // exact same filter/sort/pagination contract serves both providers.
+          const cc = String(req.query.countryCode || "").trim().toUpperCase();
           const raw = await sogo.giftcardBuyProducts({
-            country_code: countryFilter || undefined,
-            search: search || undefined,
-            page,
+            country_code: cc || undefined,
+            search: String(req.query.search || "").trim() || undefined,
+            page: 1,
           });
-          let products: any[] = Array.isArray(raw) ? raw : (raw?.data || raw?.products || []);
-          if (search) {
-            products = products.filter((p) =>
-              String(p.product_name || p.brand_name || "").toLowerCase().includes(search)
-              || String(p.category_name || "").toLowerCase().includes(search));
-          }
-          const giftcards = products.map((p: any) => ({
+          const products: any[] = Array.isArray(raw) ? raw : (raw?.data || raw?.products || []);
+          const giftcards: BuyCatalogEntry[] = products.map((p: any) => ({
             sku: String(p.product_id),
             provider: "sogo",
             title: p.product_name || p.brand_name || `Product ${p.product_id}`,
@@ -1088,39 +1276,53 @@ router.get("/buy/catalog", authenticateToken, checkSubscriptionStatus, async (re
             denomination_type: p.denomination_type || null,
             denominations: p.fixed_recipient_denominations || [],
             currency: p.currency_code || "USD",
+            currency_symbol: null,
+            categories: p.category_name ? [String(p.category_name)] : [],
+            // Rows WITHOUT region data ADOPT the picked country — the same
+            // semantics as the sell flow (a provider row without a country
+            // list can never silently vanish under a region filter).
+            regions: p.country_code
+              ? [{ name: String(p.country_name || p.country_code), code: String(p.country_code).toUpperCase() }]
+              : (cc ? [{ name: cc, code: cc }] : []),
+            pre_order: false,
+            availability: "available" as BuyAvailability,
             category: p.category_name || null,
             country_code: p.country_code || null,
             country_name: p.country_name || null,
             country_flag_url: p.country_flag_url || null,
           }));
+          const pageData = await buildBuyCatalogPage(provider, giftcards, req);
           await noteLookup("sogo", "buy", true, undefined, Date.now() - started);
           return res.json({
             success: true,
             provider,
             enabled: true,
             payment_methods: ["NAIRA"],
-            giftcards,
-            page,
-            total: giftcards.length,
-            total_pages: 1,
+            giftcards: pageData.cards,
+            page: pageData.page,
+            per_page: pageData.perPage,
+            total: pageData.total,
+            total_pages: pageData.totalPages,
+            meta: {
+              current_page: pageData.page,
+              per_page: pageData.perPage,
+              from: pageData.from,
+              to: pageData.to,
+              last_page: pageData.totalPages,
+              total: pageData.total,
+            },
+            applied: pageData.applied,
           });
         }
 
-        // ---- Prestmit buy catalog (legacy shape preserved) -----------------
+        // ---- Prestmit buy catalog (legacy response shape preserved) -------
         const started = Date.now();
+        const allCards = await loadPrestmitBuyCatalog();
+        const pageData = await buildBuyCatalogPage(provider, allCards, req);
         // Config V2 is the CURRENT endpoint (plain /config is deprecated by
-        // Prestmit) — fall back to v1 for accounts that have not been migrated.
-        const [cfg, catalogPage] = await Promise.all([
-          prestmit.buyConfigV2().catch(() => prestmit.buyConfig().catch(() => null)),
-          prestmit.fetchBuyableGiftcards({ currencyCode: countryFilter || undefined, page, perPage, title: search || undefined }),
-        ]);
-        let cards: any[] = catalogPage?.data || catalogPage?.availableGiftCards || [];
-        if (search) {
-          cards = cards.filter((c) =>
-            String(c.title || "").toLowerCase().includes(search)
-            || (c.categories || []).some((x: any) => String(x?.name || "").toLowerCase().includes(search)));
-        }
-        const meta = catalogPage?.meta || {};
+        // Prestmit) — fall back to v1 for accounts that have not been
+        // migrated; a config failure must NOT blank the catalog.
+        const cfg = await prestmit.buyConfigV2().catch(() => prestmit.buyConfig().catch(() => null));
         await noteLookup("prestmit", "buy", true, undefined, Date.now() - started);
         return res.json({
           success: true,
@@ -1128,24 +1330,20 @@ router.get("/buy/catalog", authenticateToken, checkSubscriptionStatus, async (re
           enabled: cfg ? cfg.enabled !== false : true,
           payment_methods: cfg?.paymentMethods || ["NAIRA", "CEDIS"],
           payment_methods_all: cfg?.paymentMethodsAll || cfg?.paymentMethodsAvailability || null,
-          giftcards: cards.map((c: any) => ({
-            sku: c.sku,
-            provider: "prestmit",
-            upc: c.upc ?? null,
-            title: c.title,
-            description: c.description || null,
-            image: c.imageUrl || c.image || c.logo || c.logo_url || c.image_url || c.picture || null,
-            min_price: Number(c.minPrice ?? 0),
-            max_price: Number(c.maxPrice ?? 0),
-            currency: c.currency?.code || null,
-            currency_symbol: c.currency?.symbol || null,
-            categories: (c.categories || []).map((x: any) => x.name),
-            regions: (c.regions || []).map((x: any) => ({ name: x.name, code: x.code })),
-            pre_order: !!c.preOrder,
-          })),
-          page: meta.current_page ? Number(meta.current_page) : page,
-          total: meta.total != null ? Number(meta.total) : cards.length,
-          total_pages: meta.last_page ? Number(meta.last_page) : 1,
+          giftcards: pageData.cards,
+          page: pageData.page,
+          per_page: pageData.perPage,
+          total: pageData.total,
+          total_pages: pageData.totalPages,
+          meta: {
+            current_page: pageData.page,
+            per_page: pageData.perPage,
+            from: pageData.from,
+            to: pageData.to,
+            last_page: pageData.totalPages,
+            total: pageData.total,
+          },
+          applied: pageData.applied,
         });
       } catch (e: any) {
         lastError = e;
@@ -1163,7 +1361,6 @@ router.get("/buy/catalog", authenticateToken, checkSubscriptionStatus, async (re
     res.status(502).json({ success: false, error: userSafeErr(sogo.sogoErr(e)) });
   }
 });
-
 router.get("/buy/currencies", authenticateToken, async (_req, res) => {
   const chain = await lookupChain("buy");
   let lastError: any = null;
@@ -1230,6 +1427,55 @@ router.get("/buy/countries", authenticateToken, checkSubscriptionStatus, async (
   }
   console.error("gc buy countries error:", lastError?.message);
   res.status(502).json({ success: false, error: userSafeErr(lastError ? prestmit.prestmitErr(lastError) : "No gift card buy provider is currently available") });
+});
+
+/**
+ * STOCK CHECK — the authoritative per-amount availability probe for ONE card
+ * (Prestmit POST /giftcard-trade/buy/check-availability, body
+ * { giftCardSKU, price, quantity } → { isAvailable }). The BUY CATALOG
+ * attaches a product-level label probed at each card's minimum price; THIS
+ * endpoint checks the EXACT amount/quantity the user is about to buy — the
+ * buy sheet calls it before checkout and the calculate quote re-confirms it.
+ * Body: { giftCardSKU, price, quantity? }
+ *   → { success, provider, data: { isAvailable, sku, price, quantity } }
+ */
+router.post("/buy/check-availability", authenticateToken, checkSubscriptionStatus, async (req: AuthenticatedRequest, res) => {
+  try {
+    if (!(await assertPersonalService(res, "giftcards"))) return;
+    const sku = String(req.body?.giftCardSKU || "").trim();
+    const price = Number(req.body?.price);
+    const quantity = Math.max(1, Number(req.body?.quantity) || 1);
+    if (!sku || !Number.isFinite(price) || price <= 0) {
+      return res.status(400).json({ success: false, error: "giftCardSKU and a positive price are required" });
+    }
+    const chain = await lookupChain("buy");
+    let lastError: any = null;
+    for (const provider of chain) {
+      try {
+        if (provider === "sogo") {
+          // No stock endpoint — a product that still prices is orderable.
+          await sogo.giftcardBuyCalculate(Number(sku), price, quantity);
+          availabilityCache.set(`sogo:${sku}:${price}:${quantity}`, { at: Date.now(), value: "available" });
+          return res.json({ success: true, provider, data: { isAvailable: true, sku, price, quantity } });
+        }
+        const ok = await prestmit.buyCheckAvailability(Number(sku), price, quantity);
+        const value: BuyAvailability = ok === false ? "out_of_stock" : "available";
+        availabilityCache.set(`prestmit:${sku}:${price}:${quantity}`, { at: Date.now(), value });
+        return res.json({ success: true, provider, data: { isAvailable: ok !== false, sku, price, quantity } });
+      } catch (e: any) {
+        lastError = e;
+        await noteLookup(provider, "buy", false, e?.message);
+      }
+    }
+    console.error("gc buy check-availability error:", lastError?.message);
+    res.status(502).json({
+      success: false,
+      error: userSafeErr(lastError ? prestmit.prestmitErr(lastError) : "Availability check is temporarily unavailable"),
+    });
+  } catch (e: any) {
+    console.error("gc buy check-availability error:", e?.message);
+    res.status(502).json({ success: false, error: userSafeErr(prestmit.prestmitErr(e)) });
+  }
 });
 
 // Contract note: the personal-web client reads the quote from r.data ITSELF

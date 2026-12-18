@@ -9337,21 +9337,27 @@ protectedRouter.get("/platform-users/search", requirePermission("manage_finance"
     }
     const like = `%${q}%`;
     const rows = await query(
-      `SELECT u.id, u.name, u.email, u.phone_number, u.kyc_status,
+      `SELECT u.id, u.name, u.email, u.phone_number, u.kyc_status, u.status AS user_status,
               b.id AS business_id, b.name AS business_name,
               COALESCE((
-                SELECT json_agg(json_build_object('id', w.id, 'currency', w.currency, 'balance', w.balance, 'wallet_type', w.wallet_type) ORDER BY w.created_at)
+                SELECT json_agg(json_build_object(
+                         'id', w.id, 'currency', w.currency, 'balance', w.balance,
+                         'status', w.status, 'user_id', w.user_id, 'business_id', w.business_id
+                       ) ORDER BY w.created_at)
                 FROM wallets w WHERE w.user_id = u.id OR w.business_id = b.id
               ), '[]'::json) AS wallets
        FROM users u
        LEFT JOIN businesses b ON b.id = u.business_id
-       WHERE u.email ILIKE $1 OR u.name ILIKE $1 OR REPLACE(COALESCE(u.phone_number, ''), ' ', '') ILIKE REPLACE($1, ' ', '')
+       WHERE u.email ILIKE $1 OR u.name ILIKE $1 OR COALESCE(b.name, '') ILIKE $1
+          OR u.username ILIKE $1
+          OR REPLACE(COALESCE(u.phone_number, ''), ' ', '') ILIKE REPLACE($1, ' ', '')
        ORDER BY u.created_at DESC
        LIMIT 20`,
       [like],
     );
     res.json({ success: true, data: rows.rows });
   } catch (error: any) {
+    console.error("Platform user search failed:", error?.message);
     res.status(500).json({ success: false, error: error.message || "User search failed" });
   }
 });

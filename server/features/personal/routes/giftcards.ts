@@ -22,6 +22,7 @@ import {
 } from "../giftcard-routing";
 import { upload } from "../../../middleware/upload";
 import { createNotification } from "../../../services/notifications";
+import { sendGiftcardBuyEmail, sendGiftcardSellEmail } from "../../../services/giftcard-emails";
 import { maybeApplyRoundUp } from "./roundup";
 
 /**
@@ -804,6 +805,8 @@ router.post("/sell", authenticateToken, requirePersonalKyc(), checkSubscriptionS
            WHERE id = $1`,
           [dbInsert.rows[0].id, sogo.sogoReference(result) || reference, status, JSON.stringify(result)],
         );
+        // EMAIL — trade received confirmation (full details to the seller).
+        sendGiftcardSellEmail(dbInsert.rows[0].id, "received").catch(() => {});
         return res.status(201).json({
           success: true,
           provider,
@@ -874,6 +877,8 @@ router.post("/sell", authenticateToken, requirePersonalKyc(), checkSubscriptionS
          result.totalAmount != null ? Number(result.totalAmount) : 0,
          String(result.status || "PENDING").toLowerCase(), JSON.stringify(result.raw || result)],
       );
+      // EMAIL — trade received confirmation (full details to the seller).
+      sendGiftcardSellEmail(dbInsert.rows[0].id, "received").catch(() => {});
       return res.status(201).json({
         success: true,
         provider,
@@ -941,6 +946,8 @@ export async function settleSellTradeFromProvider(tradeId: string): Promise<{ up
           metadata: { reference: trade.reference }, isActionable: false, expiresInHours: 168,
         });
       } catch { /* best effort */ }
+      // EMAIL — sale approved + payout credited.
+      await sendGiftcardSellEmail(trade.id, "settled").catch(() => {});
       return { updated: true, status: "settled" };
     }
     if (pStatus === "cancelled" || pStatus === "failed") {
@@ -959,6 +966,8 @@ export async function settleSellTradeFromProvider(tradeId: string): Promise<{ up
           metadata: { reference: trade.reference }, isActionable: false, expiresInHours: 168,
         });
       } catch { /* best effort */ }
+      // EMAIL — trade rejected/failed notice.
+      await sendGiftcardSellEmail(trade.id, "rejected").catch(() => {});
       return { updated: true, status: pStatus === "cancelled" ? "rejected" : "failed" };
     }
     return { updated: false, status: trade.status };
@@ -1008,6 +1017,8 @@ export async function settleSellTradeFromProvider(tradeId: string): Promise<{ up
         expiresInHours: 168,
       });
     } catch { /* best effort */ }
+    // EMAIL — sale approved + payout credited.
+    await sendGiftcardSellEmail(trade.id, "settled").catch(() => {});
     return { updated: true, status: "settled" };
   }
 
@@ -1032,6 +1043,8 @@ export async function settleSellTradeFromProvider(tradeId: string): Promise<{ up
         expiresInHours: 168,
       });
     } catch { /* best effort */ }
+    // EMAIL — trade rejected/failed notice.
+    await sendGiftcardSellEmail(trade.id, "rejected").catch(() => {});
     return { updated: true, status: newStatus };
   }
   return { updated: false, status: trade.status };
@@ -1844,6 +1857,9 @@ router.post("/buy", authenticateToken, requirePersonalKyc(), checkSubscriptionSt
     if (chargedFee > 0) creditRevenueWallet(chargedFee, "NGN", reference, "Gift card buy fee", "giftcards").catch(() => {});
     // ROUND-UP AUTO-SAVE: spare change on the completed NGN purchase.
     maybeApplyRoundUp({ userId, amount: chargedTotal, sourceType: "giftcard", sourceReference: reference });
+    // EMAIL — order confirmation to the user (delivery email with codes is
+    // sent from the settlement paths when fulfilment completes later).
+    sendGiftcardBuyEmail(orderId, success.payload.status === "completed" ? "completed" : "received").catch(() => {});
     return res.status(201).json({
       success: true,
       provider: success.provider,
@@ -1938,6 +1954,8 @@ export async function settleBuyOrderFromProvider(orderId: string): Promise<{ upd
         `UPDATE giftcard_buy_orders SET status = 'completed', card_codes = COALESCE($2::jsonb, card_codes), settled_at = CURRENT_TIMESTAMP, provider_response = $3::jsonb, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
         [order.id, codes ? JSON.stringify(codes) : null, JSON.stringify(remote)],
       );
+      // EMAIL — delivery confirmation with the full code set.
+      await sendGiftcardBuyEmail(order.id, "completed").catch(() => {});
       return { updated: true, status: "completed", codes: codes || order.card_codes };
     }
     if (["refunded", "cancelled", "failed"].includes(status) && order.status !== "failed") {
@@ -1952,6 +1970,8 @@ export async function settleBuyOrderFromProvider(orderId: string): Promise<{ upd
         `UPDATE giftcard_buy_orders SET status = 'failed', failure_reason = $2, refunded_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
         [order.id, String(remote?.failure_reason || status).slice(0, 500)],
       );
+      // EMAIL — refund notice.
+      await sendGiftcardBuyEmail(order.id, "refunded").catch(() => {});
       return { updated: true, status: "failed" };
     }
     return { updated: false, status: order.status };
@@ -1972,6 +1992,8 @@ export async function settleBuyOrderFromProvider(orderId: string): Promise<{ upd
       `UPDATE giftcard_buy_orders SET status = 'completed', card_codes = COALESCE($2::jsonb, card_codes), settled_at = CURRENT_TIMESTAMP, provider_response = $3::jsonb, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
       [order.id, codes ? JSON.stringify(codes) : null, JSON.stringify(match)],
     );
+    // EMAIL — delivery confirmation with the full code set.
+    await sendGiftcardBuyEmail(order.id, "completed").catch(() => {});
     return { updated: true, status: "completed", codes: codes || order.card_codes };
   }
   if (["FAILED", "REJECTED", "REFUNDED", "CANCELLED"].includes(status) && order.status !== "failed") {
@@ -1986,6 +2008,8 @@ export async function settleBuyOrderFromProvider(orderId: string): Promise<{ upd
       `UPDATE giftcard_buy_orders SET status = 'failed', failure_reason = $2, refunded_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
       [order.id, String(match.rejectionReason || match.failure_reason || status).slice(0, 500)],
     );
+    // EMAIL — refund notice.
+    await sendGiftcardBuyEmail(order.id, "refunded").catch(() => {});
     return { updated: true, status: "failed" };
   }
   return { updated: false, status: order.status };
@@ -2051,6 +2075,8 @@ export async function processSogoGiftcardSync(): Promise<void> {
             `UPDATE giftcard_buy_orders SET status = 'completed', card_codes = COALESCE($2::jsonb, card_codes), settled_at = CURRENT_TIMESTAMP, provider_response = $3::jsonb, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
             [b.id, codes ? JSON.stringify(codes) : null, JSON.stringify(remote)],
           );
+          // EMAIL — delivery confirmation with the full code set.
+          await sendGiftcardBuyEmail(b.id, "completed").catch(() => {});
         } else if (["refunded", "cancelled", "failed"].includes(status)) {
           const o = await query(`SELECT * FROM giftcard_buy_orders WHERE id = $1`, [b.id]);
           if (o.rows[0] && o.rows[0].status !== "failed") {
@@ -2065,6 +2091,8 @@ export async function processSogoGiftcardSync(): Promise<void> {
               `UPDATE giftcard_buy_orders SET status = 'failed', failure_reason = $2, refunded_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
               [b.id, String(remote?.failure_reason || status).slice(0, 500)],
             );
+            // EMAIL — refund notice.
+            await sendGiftcardBuyEmail(b.id, "refunded").catch(() => {});
           }
         }
       } catch { /* still unfulfilled — retry next sweep */ }
@@ -2122,6 +2150,8 @@ export async function processPrestmitGiftcardSync(): Promise<void> {
               metadata: { reference: b.provider_reference }, isActionable: false, expiresInHours: 168,
             });
           } catch { /* best effort */ }
+          // EMAIL — delivery confirmation with the full code set.
+          await sendGiftcardBuyEmail(b.id, "completed").catch(() => {});
         } else if (["FAILED", "REJECTED", "REFUNDED", "CANCELLED"].includes(status)) {
           const o = await query(`SELECT * FROM giftcard_buy_orders WHERE id = $1`, [b.id]);
           const order = o.rows[0];
@@ -2137,6 +2167,8 @@ export async function processPrestmitGiftcardSync(): Promise<void> {
               `UPDATE giftcard_buy_orders SET status = 'failed', failure_reason = $2, refunded_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
               [b.id, String(match.rejectionReason || match.failure_reason || status).slice(0, 500)],
             );
+            // EMAIL — refund notice.
+            await sendGiftcardBuyEmail(b.id, "refunded").catch(() => {});
           }
         }
       } catch { /* still unfulfilled — retry next sweep */ }

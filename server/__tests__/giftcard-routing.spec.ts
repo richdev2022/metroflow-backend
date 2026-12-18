@@ -274,3 +274,54 @@ describe("noteProviderOutcome — real-traffic health recording", () => {
     expect(route.reason).toContain("unhealthy");
   });
 });
+
+// ---------------------------------------------------------------------------
+// DESK-AWARE READ ROUTING — the admin desk must reach the USER side.
+//
+// Catalog / countries / currencies / check-availability reads resolve their
+// provider through deskAwareActiveProvider(). Before this existed the desk's
+// MANUAL pin (e.g. BUY → Prestmit) only governed quotes/orders while the
+// catalog kept following the coarse personal_provider_routing toggle
+// (default sogo) — the admin pinned Prestmit and users still saw Sogo.
+// ---------------------------------------------------------------------------
+describe("deskAwareActiveProvider (catalog/lookup read routing)", () => {
+  it("MANUAL desk: the pinned provider leads reads for that direction", async () => {
+    const { deskAwareActiveProvider } = await import("../features/personal/giftcard-routing");
+    settingsMock["giftcard_routing_config"] = JSON.stringify({
+      buy: { mode: "manual", manual_provider: "prestmit" },
+      sell: { mode: "auto", manual_provider: "sogo" },
+      product_routes: { buy: {}, sell: {} },
+    });
+    invalidateRoutingCaches();
+    await expect(deskAwareActiveProvider("buy")).resolves.toBe("prestmit");
+    // SELL stays AUTO → the coarse per-service toggle decides (default sogo).
+    await expect(deskAwareActiveProvider("sell")).resolves.toBe("sogo");
+  });
+
+  it("MANUAL desk: a provider whose env keys are missing cannot be pinned — falls back to the coarse toggle", async () => {
+    const { deskAwareActiveProvider } = await import("../features/personal/giftcard-routing");
+    (prestmit.isPrestmitConfigured as any).mockReturnValue(false);
+    settingsMock["giftcard_routing_config"] = JSON.stringify({
+      buy: { mode: "manual", manual_provider: "prestmit" },
+      sell: { mode: "auto", manual_provider: "sogo" },
+      product_routes: { buy: {}, sell: {} },
+    });
+    invalidateRoutingCaches();
+    await expect(deskAwareActiveProvider("buy")).resolves.toBe("sogo");
+    (prestmit.isPrestmitConfigured as any).mockReturnValue(true);
+    invalidateRoutingCaches();
+  });
+
+  it("AUTO desk: the coarse per-service toggle (personal_provider_routing) decides the read source", async () => {
+    const { deskAwareActiveProvider } = await import("../features/personal/giftcard-routing");
+    settingsMock["giftcard_routing_config"] = "";
+    settingsMock["personal_provider_routing"] = JSON.stringify({ giftcards: "prestmit" });
+    invalidateRoutingCaches();
+    await expect(deskAwareActiveProvider("buy")).resolves.toBe("prestmit");
+    await expect(deskAwareActiveProvider("sell")).resolves.toBe("prestmit");
+    delete settingsMock["personal_provider_routing"];
+    invalidateRoutingCaches();
+    // Unset coarse toggle → default sogo in AUTO desk mode.
+    await expect(deskAwareActiveProvider("buy")).resolves.toBe("sogo");
+  });
+});

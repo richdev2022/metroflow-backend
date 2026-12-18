@@ -75,6 +75,45 @@ function isProviderConfigured(p: GiftcardProviderId): boolean {
   return true; // simulator always available as a last resort
 }
 
+/**
+ * DESK-AWARE ACTIVE PROVIDER for catalog/lookup READS, per direction.
+ *
+ * Two routing layers exist for gift cards:
+ *   1. the GIFT CARD ROUTING DESK (giftcard_routing_config — per-direction
+ *      auto/manual + per-product pins), and
+ *   2. the coarse per-service toggle (personal_provider_routing.giftcards,
+ *      default sogo) from the personal providers console.
+ *
+ * Catalog / countries / currencies / check-availability reads must follow the
+ * DESK first — otherwise the admin pins BUY to Prestmit and the user side
+ * keeps seeing Sogo products:
+ *   - MANUAL mode → the pinned provider leads every read for that direction
+ *     when it is configured; when the pinned provider's env keys are missing
+ *     we fall back to the coarse toggle (a bad pin can never blank the catalog).
+ *   - AUTO mode   → the coarse toggle keeps deciding the read source;
+ *     per-trade best-rate still resolves at quote/order time.
+ */
+export async function deskAwareActiveProvider(
+  direction: GiftcardDirection,
+): Promise<GiftcardProviderId> {
+  try {
+    const cfg = await getRoutingConfig();
+    const desk = cfg?.[direction];
+    if (
+      desk?.mode === "manual" &&
+      (desk.manual_provider === "sogo" || desk.manual_provider === "prestmit") &&
+      isProviderConfigured(desk.manual_provider)
+    ) {
+      return desk.manual_provider;
+    }
+  } catch { /* desk config unavailable → legacy coarse toggle */ }
+  // Lazy import — keeps the routing engine dependency-light (provider-routing
+  // pulls the bitnob client) and avoids any module-load cycles. The cast is
+  // sound: SERVICE_PROVIDERS.giftcards only ever holds sogo|prestmit|simulator.
+  const { getActiveProvider } = await import("./provider-routing");
+  return (await getActiveProvider("giftcards")) as GiftcardProviderId;
+}
+
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------

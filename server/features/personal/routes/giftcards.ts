@@ -18,6 +18,7 @@ import {
   getRoutingConfig,
   getProviderHealth,
   noteProviderOutcome,
+  deskAwareActiveProvider,
 } from "../giftcard-routing";
 import { upload } from "../../../middleware/upload";
 import { createNotification } from "../../../services/notifications";
@@ -158,10 +159,17 @@ async function buyFeePercent(): Promise<number> {
 // ---------------------------------------------------------------------------
 router.get("/status", authenticateToken, async (_req: AuthenticatedRequest, res) => {
   const provider = await activeGiftcardProvider();
+  // Desk-aware effective providers per direction — the coarse `provider`
+  // above is kept for backward compatibility; the desk pins a direction to a
+  // specific provider in MANUAL mode and that is what the user side sees.
+  const buy_provider = await deskAwareActiveProvider("buy");
+  const sell_provider = await deskAwareActiveProvider("sell");
   res.json({
     success: true,
     data: {
       provider,
+      buy_provider,
+      sell_provider,
       configured:
         provider === "sogo" ? sogo.isSogoConfigured()
         : provider === "prestmit" ? prestmit.isPrestmitConfigured()
@@ -202,10 +210,15 @@ function isRealProviderConfigured(p: RealProvider): boolean {
   return p === "sogo" ? sogo.isSogoConfigured() : prestmit.isPrestmitConfigured();
 }
 
-/** Providers to try for a catalog/lookup read, in order: the active provider
- * first, then every other CONFIGURED real provider. */
+/** Providers to try for a catalog/lookup read, in order: the ACTIVE provider
+ * first, then every other CONFIGURED real provider.
+ *
+ * The active provider is DESK-AWARE: when the gift card routing desk pins a
+ * direction to MANUAL (e.g. BUY → Prestmit) that provider leads the reads for
+ * that direction — only the desk's AUTO mode defers to the coarse per-service
+ * toggle. Without this, the admin desk toggle never reaches the user side. */
 async function lookupChain(direction: "buy" | "sell"): Promise<RealProvider[]> {
-  const active = await activeGiftcardProvider();
+  const active = await deskAwareActiveProvider(direction);
   const chain: RealProvider[] = [];
   if (active === "sogo" || active === "prestmit") chain.push(active);
   const other: RealProvider = active === "sogo" ? "prestmit" : "sogo";

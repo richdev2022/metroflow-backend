@@ -154,6 +154,8 @@ bases share the same path scheme (`/partners/v1`).
 | `PRESTMIT_WEBHOOK_SIGNING_KEY` | optional | Verifies `x-prestmit-signature` = `base64(HMAC_SHA256(key, raw body))` on webhooks; the sync cron polls history anyway when unset. |
 | `PRESTMIT_ACCOUNT_PIN` | optional | Partner account 4-digit PIN — **required for `POST /giftcard-trade/buy/create`**. |
 | `PRESTMIT_PUBLIC_KEY` / `PRESTMIT_PRIVATE_KEY` | optional | Key-pair presence flags surfaced by the admin Personal Products console. |
+| `ESIM_GO_API_KEY` | ✅ | eSIM Go Travel API key — portal.esim-go.com → **Account Settings → API Details**. Prepaid USD account; top up the balance or every order fails validation. |
+| `ESIM_GO_BASE_URL` | optional | Override; default `https://api.esim-go.com/v2.5` (verified live). |
 
 ### Status & required action
 
@@ -409,6 +411,7 @@ reference, full payload, signature verdict and processing outcome.
    - Bitnob → `https://api.metricorex.com/api/personal/webhooks/bitnob`
    - Prestmit → same handler family (`personal-webhooks.ts`), signed with
      `PRESTMIT_WEBHOOK_SIGNING_KEY`
+   - eSIM Go → `https://api.metricorex.com/api/webhook/esim-go` — set it in portal.esim-go.com → Account Settings → API Details → **Callback URL** with **Callback Version = V3** (HMAC-SHA256 with the API key; `X-Webhook-Id` dedup is handled server-side)
    - Sogo → `https://api.metricorex.com/api/webhook/sogo`, and store the
      signing secret it shows as `SOGO_WEBHOOK_SECRET` (see §14)
    - Flutterwave → backend `/api/webhook` with `verif-hash` = `FLW_SECRET_HASH`

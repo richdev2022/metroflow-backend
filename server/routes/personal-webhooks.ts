@@ -2,6 +2,7 @@ import express from "express";
 import { Request, Response } from "express";
 import { query, pool } from "../db";
 import { verifyPrestmitWebhook } from "../services/prestmit";
+import { verifyEsimGoWebhookSignature } from "../services/esim-go";
 import { creditWallet, insertTransaction } from "../features/personal/personal-utils";
 import { createNotification } from "../services/notifications";
 import { sendGiftcardBuyEmail } from "../services/giftcard-emails";
@@ -1707,6 +1708,228 @@ export async function sogoWebhookHandler(req: Request, res: Response) {
   } catch (e: any) {
     console.error("[sogo webhook] error:", e?.message);
     await logWebhookEvent({ provider: "sogo", eventType: event || "unknown", payload, status: "failed", signatureValid, error: e?.message });
+    return res.status(500).json({ success: false });
+  }
+}
+
+// ===========================================================================
+// eSIM Go webhooks (travel eSIM callbacks) — POST /webhook/esim-go
+//
+// Configured in the eSIM Go Portal: Account Settings → API Details →
+// Callback URL (+ Callback Version = V3). Contract (docs, verified 2026-12):
+//   Headers: X-Webhook-Id (UUID, STABLE across retries/resends → dedup key)
+//            X-Signature-SHA256 (V3 only: base64(HMAC_SHA256(API_KEY, raw body)))
+//   Body:    { iccid, alertType, bundle: { id, reference, name, description,
+//            initialQuantity(bytes), remainingQuantity(bytes), startTime,
+//            endTime, unlimited } }
+//   alertTypes: Utilisation | FirstAttachment | FirstUse | LocationUpdate |
+//            ProfileStatusChange | BalanceThreshold | Topup |
+//            EsimDeletionScheduled | EsimDeleted | MsisdnEnabled |
+//            MsisdnDisabled | SmsFailed
+//
+// Money safety: these callbacks NEVER move wallet funds — travel eSIMs are
+// paid at purchase time and refunded synchronously on failure. The callbacks
+// only update usage/lifecycle state and fire user notifications.
+// ===========================================================================
+
+/** Atomic webhook-id dedup: first writer wins, retries land on the conflict. */
+async function claimEsimWebhook(webhookId: string, alertType: string, iccid: string, payload: any): Promise<boolean> {
+  const r = await query(
+    `INSERT INTO esim_webhook_events (webhook_id, alert_type, iccid, payload)
+     VALUES ($1, $2, $3, $4::jsonb)
+     ON CONFLICT (webhook_id) DO NOTHING
+     RETURNING webhook_id`,
+    [String(webhookId).slice(0, 64), String(alertType || "unknown").slice(0, 60), iccid ? String(iccid).slice(0, 32) : null, JSON.stringify(payload ?? {})],
+  );
+  return r.rows.length > 0;
+}
+
+async function findOrderByIccid(iccid: string): Promise<any> {
+  if (!iccid) return null;
+  const r = await query(`SELECT * FROM esim_orders WHERE iccid = $1 ORDER BY created_at DESC LIMIT 1`, [String(iccid).slice(0, 32)]);
+  return r.rows[0] ?? null;
+}
+
+/** Persist usage rows + fire threshold notifications (once per crossing). */
+async function handleEsimUtilisation(payload: any): Promise<void> {
+  const iccid = String(payload?.iccid || "");
+  const order = await findOrderByIccid(iccid);
+  if (!order) return;
+  const b = payload?.bundle || {};
+  const initialBytes = Number(b?.initialQuantity || 0);
+  const remainingBytes = Number(b?.remainingQuantity || 0);
+  const unlimited = !!b?.unlimited;
+  const percentLeft = unlimited || initialBytes <= 0 ? -1 : Math.round((remainingBytes / initialBytes) * 100);
+  const usage = {
+    status: order.esim_status || null,
+    bundles: [{
+      name: String(b?.name || ""),
+      remainingMb: unlimited ? -1 : Math.round(remainingBytes / 1_000_000),
+      initialMb: unlimited ? -1 : Math.round(initialBytes / 1_000_000),
+      percentLeft,
+      unlimited,
+      endTime: b?.endTime ? String(b.endTime) : null,
+    }],
+  };
+  await query(
+    `UPDATE esim_orders SET last_usage = $2::jsonb, usage_updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+    [order.id, JSON.stringify(usage)],
+  );
+  // Threshold notifications — notify when the LATEST bundle crosses 20% / 10%
+  // or hits 0. The previous stored snapshot prevents duplicate alerts.
+  const prevBundles = Array.isArray((order.last_usage as any)?.bundles) ? (order.last_usage as any).bundles : [];
+  const prev = prevBundles.length ? Number(prevBundles[0]?.percentLeft) : null;
+  const name = usage.bundles[0]?.name || order.package_name || "Your data bundle";
+  if (percentLeft >= 0) {
+    if (percentLeft <= 0 && (prev === null || prev > 0)) {
+      await notifyEsimUser(order, "Data exhausted", `${name} is used up. Top up from the eSIM screen to stay connected.`);
+    } else if (percentLeft <= 10 && (prev === null || prev > 10)) {
+      await notifyEsimUser(order, "Data running low", `Only ${percentLeft}% of ${name} remains.`);
+    } else if (percentLeft <= 20 && (prev === null || prev > 20)) {
+      await notifyEsimUser(order, "Data usage alert", `${percentLeft}% of ${name} remains.`);
+    }
+  }
+}
+
+async function notifyEsimUser(order: any, title: string, message: string): Promise<void> {
+  try {
+    const { createNotification } = await import("../services/notifications");
+    await createNotification({
+      businessId: String(order.business_id || ""),
+      userId: String(order.user_id),
+      type: "system", title, message,
+      actionUrl: "/esim", actionType: "view_order",
+      metadata: { reference: order.reference }, isActionable: true, expiresInHours: 720,
+    });
+  } catch { /* best effort */ }
+}
+
+async function handleEsimProfileStatus(payload: any, fallbackStatus?: string): Promise<void> {
+  const iccid = String(payload?.iccid || "");
+  const order = await findOrderByIccid(iccid);
+  if (!order) return;
+  const status = String(payload?.status || payload?.profileStatus || fallbackStatus || "").toUpperCase();
+  if (!status) return;
+  await query(`UPDATE esim_orders SET esim_status = $2, updated_at = CURRENT_TIMESTAMP WHERE id = $1`, [order.id, status.slice(0, 20)]);
+  if (status === "ACTIVE") await notifyEsimUser(order, "eSIM connected", "Your eSIM is installed and connected to a network.");
+  if (status === "DELETED") await notifyEsimUser(order, "eSIM deleted", "Your eSIM profile was deleted by the operator.");
+}
+
+/**
+ * @openapi
+ * /webhook/esim-go:
+ *   post:
+ *     summary: eSIM Go callback receiver (travel eSIM)
+ *     description: |
+ *       Receives eSIM Go V3 callbacks (eSIM Usage, First Attachment, First Use,
+ *       Profile Status Change, Balance Threshold, Topup, Deletion, MSISDN, SMS).
+ *       Configure this URL in the eSIM Go Portal (Account Settings → API
+ *       Details → Callback URL) with Callback Version = V3. Every event is
+ *       recorded on the Admin webhook feed; X-Webhook-Id deduplicates retries.
+ *     tags: [Webhooks]
+ *     security: []
+ *     parameters:
+ *       - in: header
+ *         name: X-Webhook-Id
+ *         schema: { type: string, format: uuid }
+ *         required: true
+ *         description: Stable UUID for this callback (same across retries)
+ *       - in: header
+ *         name: X-Signature-SHA256
+ *         schema: { type: string }
+ *         description: base64(HMAC-SHA256(apiKey, raw body)) — V3 callbacks
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             properties:
+ *               iccid: { type: string }
+ *               alertType: { type: string, example: Utilisation }
+ *               bundle:
+ *                 type: object
+ *                 properties:
+ *                   name: { type: string }
+ *                   initialQuantity: { type: integer, description: bytes }
+ *                   remainingQuantity: { type: integer, description: bytes }
+ *                   unlimited: { type: boolean }
+ *                   endTime: { type: string, format: date-time }
+ *     responses:
+ *       200:
+ *         description: Event accepted (processed | duplicate | ignored on the admin feed)
+ *       401:
+ *         description: Invalid X-Signature-SHA256 signature
+ */
+export async function esimGoWebhookHandler(req: Request, res: Response) {
+  let payload: any = null;
+  let signatureValid: boolean | null = null; // null = V2 (unsigned) callback
+  const webhookId = String(req.headers["x-webhook-id"] || "").slice(0, 64);
+  try {
+    const raw = rawBody(req);
+    const signature = req.headers["x-signature-sha256"] as string | undefined;
+    if (signature) {
+      // V3 — the HMAC key IS the API key.
+      if (!verifyEsimGoWebhookSignature(raw, signature)) {
+        signatureValid = false;
+        payload = asJson(req);
+        console.warn("[esim-go webhook] signature verification failed");
+        await logWebhookEvent({ provider: "esim-go", eventType: String(payload?.alertType || "unknown"), reference: webhookId || null, payload, status: "rejected", signatureValid, error: "Invalid X-Signature-SHA256" });
+        return res.status(401).json({ success: false, error: "Invalid webhook signature" });
+      }
+      signatureValid = true;
+    }
+    payload = asJson(req);
+    const alertType = String(payload?.alertType || "unknown");
+    const iccid = String(payload?.iccid || "");
+
+    if (webhookId) {
+      const claimed = await claimEsimWebhook(webhookId, alertType, iccid, payload).catch(() => true);
+      if (!claimed) {
+        console.log(`[esim-go webhook] duplicate ${webhookId} (${alertType}) — skipping`);
+        await logWebhookEvent({ provider: "esim-go", eventType: alertType, reference: webhookId, payload, status: "duplicate", signatureValid });
+        return res.json({ success: true, duplicate: true });
+      }
+    }
+
+    console.log(`[esim-go webhook] ${alertType}${iccid ? ` iccid=${iccid}` : ""}`);
+    switch (alertType) {
+      case "Utilisation":
+        await handleEsimUtilisation(payload);
+        break;
+      case "FirstAttachment":
+      case "FirstUse":
+        await handleEsimProfileStatus(payload, "ACTIVE");
+        break;
+      case "ProfileStatusChange":
+        await handleEsimProfileStatus(payload);
+        break;
+      case "EsimDeleted":
+        await handleEsimProfileStatus(payload, "DELETED");
+        break;
+      case "EsimDeletionScheduled":
+      case "LocationUpdate":
+      case "MsisdnEnabled":
+      case "MsisdnDisabled":
+      case "SmsFailed":
+        // Logged on the admin feed; no order state to change.
+        break;
+      case "BalanceThreshold":
+        console.warn(`[esim-go webhook] ORGANISATION BALANCE LOW — top up the eSIM Go account`);
+        break;
+      case "Topup":
+        console.log("[esim-go webhook] organisation balance topped up");
+        break;
+      default:
+        console.log("[esim-go webhook] unhandled alertType:", alertType);
+        await logWebhookEvent({ provider: "esim-go", eventType: alertType, reference: webhookId || iccid || null, payload, status: "ignored", signatureValid });
+        return res.json({ success: true });
+    }
+    await logWebhookEvent({ provider: "esim-go", eventType: alertType, reference: webhookId || iccid || null, payload, status: "processed", signatureValid });
+    return res.json({ success: true });
+  } catch (e: any) {
+    console.error("[esim-go webhook] error:", e?.message);
+    await logWebhookEvent({ provider: "esim-go", eventType: String(payload?.alertType || "unknown"), reference: webhookId || null, payload, status: "failed", signatureValid, error: e?.message });
     return res.status(500).json({ success: false });
   }
 }

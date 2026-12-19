@@ -6373,7 +6373,7 @@
     "/api/webhook/prestmit": {
       "post": {
         "summary": "Prestmit webhook (gift card trades + withdrawals)",
-        "description": "Public callback for Prestmit gift-card outcomes — sell approved / rejected (user trade settlement), buy outcomes (order codes) and withdrawal approved / rejected (partner-wallet payouts, reconciliation only). Signature-verified against the captured raw request body.\n",
+        "description": "Public callback for Prestmit gift-card outcomes — sell approved / rejected (user trade settlement), the recheck-aware buy lifecycle (approved = completed incl. Failed→Completed after a recheck; rejected = FAILED awaiting recheck, funds NOT returned yet; cancelled = recheck-confirmed final failure, wallet refunded) and withdrawal approved / rejected (partner-wallet payouts, reconciliation only). Signature-verified against the captured raw request body.\n",
         "tags": [
           "Webhooks"
         ],
@@ -6594,6 +6594,86 @@
           },
           "503": {
             "description": "Server has no SOGO_WEBHOOK_SECRET configured (fail closed — set the env, then retry)"
+          }
+        }
+      }
+    },
+    "/api/webhook/esim-go": {
+      "post": {
+        "summary": "eSIM Go callback receiver (travel eSIM)",
+        "description": "Receives eSIM Go V3 callbacks (eSIM Usage, First Attachment, First Use,\nProfile Status Change, Balance Threshold, Topup, Deletion, MSISDN, SMS).\nConfigure this URL in the eSIM Go Portal (Account Settings → API\nDetails → Callback URL) with Callback Version = V3. Every event is\nrecorded on the Admin webhook feed; X-Webhook-Id deduplicates retries.\n",
+        "tags": [
+          "Webhooks"
+        ],
+        "security": [],
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Webhook-Id",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "required": true,
+            "description": "Stable UUID for this callback (same across retries)"
+          },
+          {
+            "in": "header",
+            "name": "X-Signature-SHA256",
+            "schema": {
+              "type": "string"
+            },
+            "description": "base64(HMAC-SHA256(apiKey, raw body)) — V3 callbacks"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "iccid": {
+                    "type": "string"
+                  },
+                  "alertType": {
+                    "type": "string",
+                    "example": "Utilisation"
+                  },
+                  "bundle": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "initialQuantity": {
+                        "type": "integer",
+                        "description": "bytes"
+                      },
+                      "remainingQuantity": {
+                        "type": "integer",
+                        "description": "bytes"
+                      },
+                      "unlimited": {
+                        "type": "boolean"
+                      },
+                      "endTime": {
+                        "type": "string",
+                        "format": "date-time"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Event accepted (processed | duplicate | ignored on the admin feed)"
+          },
+          "401": {
+            "description": "Invalid X-Signature-SHA256 signature"
           }
         }
       }
@@ -11122,6 +11202,275 @@
         }
       }
     },
+    "/api/admin/esim/overview": {
+      "get": {
+        "summary": "eSIM ops overview (stats + revenue + provider health)",
+        "tags": [
+          "Admin eSIM"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Aggregated eSIM order statistics and provider state"
+          }
+        }
+      }
+    },
+    "/api/admin/esim/provider": {
+      "get": {
+        "summary": "Live eSIM Go organisation status (balance, spend caps, groups)",
+        "tags": [
+          "Admin eSIM"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Organisation state; degraded:true when the API call fails"
+          }
+        }
+      }
+    },
+    "/api/admin/esim/orders": {
+      "get": {
+        "summary": "All eSIM orders (filters + pagination)",
+        "tags": [
+          "Admin eSIM"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "query",
+            "name": "status",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "mode",
+            "schema": {
+              "type": "string",
+              "description": "esimgo|simulated|flutterwave"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "schema": {
+              "type": "string",
+              "description": "reference / package / iccid search"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "schema": {
+              "type": "integer",
+              "default": 1
+            }
+          },
+          {
+            "in": "query",
+            "name": "perPage",
+            "schema": {
+              "type": "integer",
+              "default": 25,
+              "maximum": 100
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Paginated order list with total count"
+          }
+        }
+      }
+    },
+    "/api/admin/esim/orders/{reference}": {
+      "get": {
+        "summary": "eSIM order detail",
+        "tags": [
+          "Admin eSIM"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "reference",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Full order row (incl. activation + provider response)"
+          },
+          "404": {
+            "description": "Unknown reference"
+          }
+        }
+      }
+    },
+    "/api/admin/esim/orders/{reference}/resync": {
+      "post": {
+        "summary": "Pull latest order + eSIM state from eSIM Go into the local row",
+        "description": "Re-fetches the provider order (and eSIM detail when an ICCID exists)\nand updates status, assignment, usage and lifecycle fields. Use this\nwhen a webhook was missed or an order is stuck in processing.\n",
+        "tags": [
+          "Admin eSIM"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "reference",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Order resynced (returns the updated row)"
+          },
+          "400": {
+            "description": "Provider not configured / order has no provider reference"
+          }
+        }
+      }
+    },
+    "/api/admin/esim/orders/{reference}/refund": {
+      "post": {
+        "summary": "Refund an unused bundle to the eSIM Go balance and the user wallet",
+        "description": "Finds the order's unused inventory row on eSIM Go (GET /inventory by\nbundle name + ICCID), refunds it to the organisation balance\n(POST /inventory/refund), then credits the buyer's wallet in full and\nrecords the refund transaction. Guarded: only 'success' live orders\nthat were never refunded; idempotent via the refunded_at flag.\n",
+        "tags": [
+          "Admin eSIM"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "reference",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Refund completed (provider + wallet)"
+          },
+          "400": {
+            "description": "Order not refundable (not success / already refunded / no unused inventory)"
+          }
+        }
+      }
+    },
+    "/api/admin/esim/esims/{iccid}": {
+      "get": {
+        "summary": "Live eSIM detail from eSIM Go (bundles, usage, status)",
+        "tags": [
+          "Admin eSIM"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "iccid",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Provider eSIM object (degraded:true on failure)"
+          }
+        }
+      }
+    },
+    "/api/admin/esim/config": {
+      "get": {
+        "summary": "eSIM pricing configuration (markup over USD catalogue price)",
+        "tags": [
+          "Admin eSIM"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current markup percentage"
+          }
+        }
+      },
+      "put": {
+        "summary": "Set the eSIM price markup percentage (0-100)",
+        "tags": [
+          "Admin eSIM"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "markup_pct": {
+                    "type": "number",
+                    "example": 10
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Markup saved"
+          }
+        }
+      }
+    },
     "/api/admin/auth/login": {
       "post": {
         "summary": "Admin login",
@@ -13561,6 +13910,673 @@
         "responses": {
           "200": {
             "description": "List of activity logs"
+          }
+        }
+      }
+    },
+    "/api/esim/countries": {
+      "get": {
+        "summary": "Travel eSIM covered countries (eSIM Go catalogue)",
+        "description": "Distinct destination countries with their bundle counts and region, from the live eSIM Go catalogue (cached 15 min). Falls back to the simulator catalogue when no API key is configured.",
+        "tags": [
+          "eSIM"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Country list with bundle counts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "provider": {
+                      "type": "string",
+                      "enum": [
+                        "esimgo",
+                        "simulated"
+                      ]
+                    },
+                    "countries": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "code": {
+                            "type": "string",
+                            "example": "AT"
+                          },
+                          "name": {
+                            "type": "string",
+                            "example": "Austria"
+                          },
+                          "region": {
+                            "type": "string",
+                            "example": "Europe"
+                          },
+                          "bundles": {
+                            "type": "integer"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Catalogue temporarily unavailable"
+          }
+        }
+      }
+    },
+    "/api/esim/plans": {
+      "get": {
+        "summary": "Travel eSIM bundles priced in NGN",
+        "description": "Every eSIM Go catalogue bundle converted to NGN (live USD→NGN FX rate\n+ esim_price_markup_pct admin knob, default 10%). Filters: country\n(ISO-2), free-text q (name/description/country), group (bundle group),\nunlimited=1. `fee`/`total` mirror what /purchase will charge.\n",
+        "tags": [
+          "eSIM"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "query",
+            "name": "country",
+            "schema": {
+              "type": "string",
+              "example": "AT"
+            },
+            "description": "ISO-2 destination filter"
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Free-text search across bundle name/description/country"
+          },
+          {
+            "in": "query",
+            "name": "group",
+            "schema": {
+              "type": "string",
+              "example": "Standard Fixed"
+            }
+          },
+          {
+            "in": "query",
+            "name": "unlimited",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "NGN-priced package list + pricing metadata",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "success": {
+                      "type": "boolean"
+                    },
+                    "provider": {
+                      "type": "string",
+                      "enum": [
+                        "esimgo",
+                        "simulated"
+                      ]
+                    },
+                    "currency": {
+                      "type": "string",
+                      "example": "NGN"
+                    },
+                    "fx_rate": {
+                      "type": "number",
+                      "example": 1500
+                    },
+                    "markup_pct": {
+                      "type": "number",
+                      "example": 10
+                    },
+                    "packages": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "code": {
+                            "type": "string",
+                            "example": "esim_1GB_7D_AT_V2"
+                          },
+                          "name": {
+                            "type": "string",
+                            "example": "Austria 1GB (7D)"
+                          },
+                          "dataAmountMb": {
+                            "type": "integer",
+                            "description": "-1 when unlimited"
+                          },
+                          "validityDays": {
+                            "type": "integer"
+                          },
+                          "unlimited": {
+                            "type": "boolean"
+                          },
+                          "price": {
+                            "type": "number",
+                            "description": "NGN"
+                          },
+                          "price_usd": {
+                            "type": "number"
+                          },
+                          "fee": {
+                            "type": "number",
+                            "description": "NGN"
+                          },
+                          "total": {
+                            "type": "number",
+                            "description": "NGN price + fee"
+                          },
+                          "currency": {
+                            "type": "string",
+                            "example": "NGN"
+                          },
+                          "countryCode": {
+                            "type": "string"
+                          },
+                          "countryName": {
+                            "type": "string"
+                          },
+                          "region": {
+                            "type": "string"
+                          },
+                          "imageUrl": {
+                            "type": "string"
+                          },
+                          "group": {
+                            "type": "string"
+                          },
+                          "speed": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Catalogue temporarily unavailable"
+          }
+        }
+      }
+    },
+    "/api/esim/plans/{code}": {
+      "get": {
+        "summary": "Bundle detail incl. per-country networks",
+        "tags": [
+          "eSIM"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "code",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Bundle name from the catalogue (CASE SENSITIVE, e.g. esim_1GB_7D_AT_V2)"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Full bundle with countryNetworks projection"
+          },
+          "404": {
+            "description": "Bundle not found in the catalogue"
+          }
+        }
+      }
+    },
+    "/api/esim/purchase": {
+      "post": {
+        "summary": "Buy a travel eSIM from an NGN wallet",
+        "description": "Full purchase pipeline: KYC + transaction PIN + fraud gate → wallet\ndebit → free provider validate → eSIM Go transaction (charges the\nplatform's prepaid USD balance) → ICCID + SM-DP+ activation stored.\nAny provider failure refunds the wallet IN FULL and marks the order\nrefunded. When the provider assigns no eSIM immediately the order\nstays `processing` and completes via webhook or admin resync.\n",
+        "tags": [
+          "eSIM"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "package_code",
+                  "wallet_id",
+                  "pin"
+                ],
+                "properties": {
+                  "package_code": {
+                    "type": "string",
+                    "example": "esim_1GB_7D_AT_V2"
+                  },
+                  "wallet_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "pin": {
+                    "type": "string",
+                    "description": "Transaction PIN"
+                  },
+                  "quantity": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 5,
+                    "default": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "eSIM purchased — order carries iccid + install payload"
+          },
+          "202": {
+            "description": "Payment accepted, eSIM being prepared (pending assignment)"
+          },
+          "400": {
+            "description": "Validation / balance / PIN errors"
+          },
+          "403": {
+            "description": "Fraud rejection"
+          },
+          "502": {
+            "description": "Provider failed — wallet refunded"
+          }
+        }
+      }
+    },
+    "/api/esim/orders": {
+      "get": {
+        "summary": "My eSIM orders (purchase + top-up, usage summary)",
+        "tags": [
+          "eSIM"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Latest 100 orders, newest first"
+          }
+        }
+      }
+    },
+    "/api/esim/orders/{reference}": {
+      "get": {
+        "summary": "eSIM order detail (optional live usage refresh)",
+        "description": "`?refresh=1` pulls live bundle usage (remaining MB, percent left) from\neSIM Go for live orders with an ICCID and persists the snapshot.\nWithout refresh the last stored snapshot (or webhook update) is served.\n",
+        "tags": [
+          "eSIM"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "reference",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "refresh",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Order projection incl. install payload + usage"
+          },
+          "404": {
+            "description": "Order not found"
+          }
+        }
+      }
+    },
+    "/api/esim/orders/{reference}/install": {
+      "get": {
+        "summary": "eSIM install payload (LPA activation code + deep links)",
+        "description": "Returns the `LPA:1$<smdp>$<matchingId>` activation code, the ICCID,\nand one-tap install deep links for iOS/Android. QR renders client-side\nfrom the activation code; live orders can also fetch a provider QR via\n/orders/{reference}/qr.\n",
+        "tags": [
+          "eSIM"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "reference",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Install payload"
+          },
+          "400": {
+            "description": "eSIM not ready yet"
+          },
+          "404": {
+            "description": "Order not found"
+          }
+        }
+      }
+    },
+    "/api/esim/orders/{reference}/qr": {
+      "get": {
+        "summary": "Provider QR code PNG (live orders)",
+        "description": "Proxies the eSIM Go QR endpoint (orderReference / applyReference). Simulated orders answer 400 with the activation code instead.",
+        "tags": [
+          "eSIM"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "reference",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "image/png QR code"
+          },
+          "400": {
+            "description": "Simulated order — render the activation code client-side"
+          },
+          "502": {
+            "description": "QR unavailable from the provider"
+          }
+        }
+      }
+    },
+    "/api/esim/orders/{reference}/topup": {
+      "post": {
+        "summary": "Add a new bundle to an EXISTING eSIM",
+        "description": "Charges the NGN wallet and applies the chosen bundle to the same\nICCID via eSIM Go /esims/apply (allowReassign=false so incompatible\nbundles fail safely). Provider failure refunds the wallet in full.\nCreates a linked order row with kind=\"topup\".\n",
+        "tags": [
+          "eSIM"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "reference",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "bundle_code",
+                  "wallet_id",
+                  "pin"
+                ],
+                "properties": {
+                  "bundle_code": {
+                    "type": "string",
+                    "example": "esim_1GB_7D_AT_V2"
+                  },
+                  "wallet_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "pin": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Top-up applied"
+          },
+          "400": {
+            "description": "Only active eSIMs can be topped up / balance / PIN errors"
+          },
+          "502": {
+            "description": "Apply failed — wallet refunded"
+          }
+        }
+      }
+    },
+    "/api/esim/orders/{reference}/suspend": {
+      "post": {
+        "summary": "Suspend or unsuspend the eSIM profile",
+        "tags": [
+          "eSIM"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "reference",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "suspend": {
+                    "type": "boolean",
+                    "default": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "New suspension state"
+          },
+          "400": {
+            "description": "Simulated orders don't support suspension"
+          },
+          "502": {
+            "description": "Provider call failed"
+          }
+        }
+      }
+    },
+    "/api/esim/data/countries": {
+      "get": {
+        "summary": "[Legacy] NG phone-number data top-up — covered countries",
+        "description": "Legacy Flutterwave data-bundle top-up surface (previously owned /esim/*). Travel eSIM now owns the top-level paths.",
+        "tags": [
+          "eSIM Legacy Data"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Country list"
+          }
+        }
+      }
+    },
+    "/api/esim/data/plans": {
+      "get": {
+        "summary": "[Legacy] NG phone-number data bundles (Flutterwave live catalog)",
+        "tags": [
+          "eSIM Legacy Data"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "query",
+            "name": "country",
+            "schema": {
+              "type": "string",
+              "default": "NG"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Data package list"
+          },
+          "503": {
+            "description": "Catalogue temporarily unavailable"
+          }
+        }
+      }
+    },
+    "/api/esim/data/purchase": {
+      "post": {
+        "summary": "[Legacy] Buy an NG data bundle for a phone number",
+        "description": "Direct-to-carrier data top-up via Flutterwave bills (customer_ref required, NG format 0XXXXXXXXXX). Failure refunds the wallet.",
+        "tags": [
+          "eSIM Legacy Data"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "package_code",
+                  "wallet_id",
+                  "pin",
+                  "customer_ref"
+                ],
+                "properties": {
+                  "package_code": {
+                    "type": "string"
+                  },
+                  "wallet_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "pin": {
+                    "type": "string"
+                  },
+                  "customer_ref": {
+                    "type": "string",
+                    "example": "08031234567"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Data delivered"
+          },
+          "400": {
+            "description": "Validation / balance / PIN errors"
+          },
+          "502": {
+            "description": "Purchase failed and was refunded"
           }
         }
       }

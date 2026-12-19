@@ -34,6 +34,7 @@ let sentryInitialized = !!process.env.SENTRY_DSN;
   import billsUnifiedRouter from "./features/personal/routes/bills";
   import personalRmbRouter from "./features/personal/routes/rmb";
   import { sogoWebhookHandler } from "./routes/personal-webhooks";
+  import { esimGoWebhookHandler } from "./routes/personal-webhooks";
   import savingsPersonalRouter from "./features/personal/savings";
   import personalDonationsRouter from "./features/personal/routes/donations";
   import personalRoundupRouter from "./features/personal/routes/roundup";
@@ -47,6 +48,7 @@ let sentryInitialized = !!process.env.SENTRY_DSN;
   import stablecoinRouter from "./features/personal/stablecoin";
   import adminPersonalRouter from "./routes/admin_personal";
   import adminPrestmitRouter from "./routes/admin_prestmit";
+  import adminEsimRouter from "./routes/admin_esim";
   import adminProvidersRouter from "./routes/admin_providers";
   import adminGiftcardRoutingRouter from "./routes/admin_giftcard_routing";
   import adminLiquidityRouter from "./routes/admin_liquidity";
@@ -1113,6 +1115,8 @@ export async function createServer() {
   // ops router (boosts, moderation, ledgers, boost pricing) coexists below
   // with distinct subpaths.
   mainRouter.use("/admin/personal/prestmit", adminPrestmitRouter);
+  // eSIM Go travel eSIM admin console (orders, provider balance, refunds).
+  mainRouter.use("/admin/esim", adminEsimRouter);
   // Gift card provider routing desk — per-direction (buy/sell) auto/manual
   // switching, per-product provider pins, health probes, full product lists.
   mainRouter.use("/admin/personal/giftcards", adminGiftcardRoutingRouter);
@@ -1393,6 +1397,9 @@ export async function createServer() {
   mainRouter.post("/webhook/bitnob/stablecoin", stablecoinWebhookHandler);
   // Sogo partner webhooks — bills, gift cards, RMB, crypto deposits.
   mainRouter.post("/webhook/sogo", sogoWebhookHandler);
+  // eSIM Go travel eSIM callbacks (usage, install, lifecycle) — V3 HMAC
+  // verified inside; configure in the eSIM Go Portal (Callback URL + Version V3).
+  mainRouter.post("/webhook/esim-go", esimGoWebhookHandler);
 
   // Notifications API routes
   mainRouter.get("/notifications", authenticateToken, checkSubscriptionStatus, getNotifications);

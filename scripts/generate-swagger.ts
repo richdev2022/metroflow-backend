@@ -39,7 +39,13 @@ const options = {
       },
     ],
   },
-  apis: ["./server/routes/*.ts", "./server/index.ts"],
+  apis: [
+    "./server/routes/*.ts",
+    "./server/index.ts",
+    // Personal feature routers live outside server/routes — the eSIM (eSIM Go
+    // travel) integration is swagger-documented inline next to its handlers.
+    "./server/features/personal/routes/esim.ts",
+  ],
 };
 
 const specs = swaggerJsdoc(options);

@@ -10,7 +10,7 @@
 import { query } from "../db";
 import { sendEmail } from "./email-sender";
 
-type BuyEvent = "received" | "completed" | "refunded";
+type BuyEvent = "received" | "completed" | "refunded" | "failed";
 type SellEvent = "received" | "settled" | "rejected";
 
 const esc = (v: any): string =>
@@ -100,7 +100,7 @@ const codesTable = (codes: any): string => {
     </div>`;
 };
 
-/** BUY — fired on order received, completion (with codes) and refund. */
+/** BUY — fired on order received, completion (with codes), recheck-pending failure and refund. */
 export async function sendGiftcardBuyEmail(orderId: string, event: BuyEvent): Promise<boolean> {
   try {
     const r = await query(`SELECT * FROM giftcard_buy_orders WHERE id = $1 LIMIT 1`, [orderId]);
@@ -114,19 +114,23 @@ export async function sendGiftcardBuyEmail(orderId: string, event: BuyEvent): Pr
         ? `Gift card delivered — ${o.giftcard_name} (${o.reference})`
         : event === "refunded"
           ? `Gift card order refunded — ${o.giftcard_name} (${o.reference})`
-          : `Gift card order received — ${o.giftcard_name} (${o.reference})`;
+          : event === "failed"
+            ? `Gift card order under review — ${o.giftcard_name} (${o.reference})`
+            : `Gift card order received — ${o.giftcard_name} (${o.reference})`;
 
     const intro =
       event === "completed"
         ? "Your purchase is complete. The code(s) below are ready to redeem."
         : event === "refunded"
           ? "The provider could not fulfil this order. The full amount has been refunded to your wallet."
-          : "We have received your order. Codes are delivered as soon as fulfilment completes — you can also refresh the status in the app.";
+          : event === "failed"
+            ? "The provider could not complete your purchase instantly and is rechecking it. Your funds are safely on hold — we will deliver the card or refund your wallet as soon as the recheck concludes. No action is needed from you."
+            : "We have received your order. Codes are delivered as soon as fulfilment completes — you can also refresh the status in the app.";
 
     const body = `
       ${detailTable([
         ["Reference", `<span style="font-family:monospace">${esc(o.reference)}</span>`],
-        ["Status", statusPill(event === "completed" ? "completed" : event === "refunded" ? "failed" : o.status)],
+        ["Status", statusPill(event === "completed" ? "completed" : event === "refunded" || event === "failed" ? "failed" : o.status)],
         ["Card", esc(o.giftcard_name)],
         ["SKU", esc(o.giftcard_sku)],
         ["Quantity", esc(o.quantity)],
@@ -135,13 +139,13 @@ export async function sendGiftcardBuyEmail(orderId: string, event: BuyEvent): Pr
         ["Total charged", money(o.total_charged, o.currency)],
         ["Provider", esc(o.provider || "—")],
         ["Ordered at", esc(o.created_at)],
-        ...(event === "refunded" && o.failure_reason ? [["Reason", esc(String(o.failure_reason).slice(0, 300))] as [string, string]] : []),
+        ...((event === "refunded" || event === "failed") && o.failure_reason ? [["Reason", esc(String(o.failure_reason).slice(0, 300))] as [string, string]] : []),
       ])}
       ${event === "completed" ? codesTable(o.card_codes) : ""}
     `;
 
     return sendEmail(user.email, user.name, subject, shell(
-      event === "completed" ? "Your gift card is here 🎉" : event === "refunded" ? "Order refunded" : "Order received",
+      event === "completed" ? "Your gift card is here 🎉" : event === "refunded" ? "Order refunded" : event === "failed" ? "Order under review" : "Order received",
       intro,
       body,
     ));

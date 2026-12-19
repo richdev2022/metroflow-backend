@@ -22,6 +22,37 @@ import { getSocketServer } from "../socket";
  * webhook tells us the final file key + duration + size.
  */
 
+/**
+ * Every validated LiveKit callback is recorded into squad_webhooks so the
+ * Admin Console "Webhooks" screen shows the livekit provider in the unified
+ * feed (same contract as the prestmit / bitnob / sogo / squad logging).
+ * Logging must never break recording finalization — failures are swallowed.
+ */
+async function logLivekitEvent(input: {
+  eventType: string;
+  payload?: any;
+  status?: "processed" | "duplicate" | "ignored" | "rejected" | "failed";
+  signatureValid?: boolean | null;
+  error?: string | null;
+}): Promise<void> {
+  try {
+    await query(
+      `INSERT INTO squad_webhooks (event_type, payload, status, provider, reference, signature_valid, error)
+       VALUES ($1, $2::jsonb, $3, 'livekit', $4, $5, $6)`,
+      [
+        String(input.eventType || "unknown").slice(0, 160),
+        JSON.stringify(input.payload ?? {}),
+        input.status || "processed",
+        input.payload?.egressInfo?.egressId ? String(input.payload.egressInfo.egressId).slice(0, 160) : null,
+        input.signatureValid === undefined ? null : input.signatureValid,
+        input.error ? String(input.error).slice(0, 2000) : null,
+      ],
+    );
+  } catch (e: any) {
+    console.warn("[livekit webhook] failed to record event:", e?.message);
+  }
+}
+
 export const livekitWebhookRouter = Router();
 
 type LivekitEgressFileResult = {
@@ -77,10 +108,14 @@ const handleLivekitWebhook: RequestHandler = async (rawReq: Request, res: Respon
       event = await receiver.receive(rawBody, authHeader);
     } catch (err: any) {
       console.warn("LiveKit webhook signature validation failed:", String(err?.message || err));
+      await logLivekitEvent({ eventType: "unknown", status: "rejected", signatureValid: false, error: String(err?.message || err) });
       return res.status(401).json({ success: false, error: "Invalid webhook signature" });
     }
 
     const eventName = String(event?.event || "");
+    // Record EVERY validated event on the unified admin feed (egress and
+    // non-egress alike) before any of the early acknowledgements below.
+    await logLivekitEvent({ eventType: eventName || "unknown", payload: event, status: "processed", signatureValid: true });
     if (!eventName.startsWith("egress_")) {
       // Not an event we act on (participant/room/track events) — acknowledge.
       return res.json({ success: true, ignored: eventName });
@@ -151,6 +186,7 @@ const handleLivekitWebhook: RequestHandler = async (rawReq: Request, res: Respon
     return res.json({ success: true, recordingId: rec.id });
   } catch (error) {
     console.error("LiveKit webhook error:", error);
+    await logLivekitEvent({ eventType: "unknown", status: "failed", error: String((error as any)?.message || error) });
     return res.status(500).json({ success: false, error: "Webhook processing failed" });
   }
 };

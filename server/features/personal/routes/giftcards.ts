@@ -1,5 +1,5 @@
 import express from "express";
-import { query } from "../../../db";
+import { query, pool } from "../../../db";
 import { AuthenticatedRequest, authenticateToken, checkSubscriptionStatus } from "../../../middleware/auth";
 import {
   getOwnedWallet, debitWallet, creditWallet, insertTransaction,
@@ -2107,8 +2107,78 @@ export async function processSogoGiftcardSync(): Promise<void> {
  * sweep from the index.ts poller): settle sell trades (credit wallets when
  * Prestmit approves) and complete/refund buy orders from live state — the
  * webhook path alone is not reliable enough to leave Prestmit trades pending
- * forever when an event is missed.
+ * forever when an event is missed. Buy refunds follow the provider's recheck
+ * contract: only a CANCELLED (final) provider status returns money — a FAILED
+ * status is recorded without a refund and kept under observation.
  */
+
+/**
+ * Refund a buy order ATOMICALLY — the shared money path for the provider
+ * "cancelled" webhook AND the reconciliation sweep.
+ *
+ * MONEY SAFETY. A single transaction (1) claims the row via a status-guarded
+ * UPDATE — only the caller that actually flips the status may move money, so
+ * concurrent webhook + sweep delivery of the same cancellation can never
+ * double-credit; (2) writes the ledger row FIRST with the unique
+ * `transactions.reference` as the replay guard; (3) moves the balance only
+ * when the ledger row was freshly inserted. A replayed cancellation rolls
+ * back and exits without touching the balance.
+ */
+export async function refundGiftcardBuyOrder(order: any, reason: string): Promise<boolean> {
+  const amount = Number(order.total_charged);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    // 1) CLAIM the cancellation — lose the race → nothing to do.
+    const claimed = await client.query(
+      `UPDATE giftcard_buy_orders
+         SET status = 'refunded', failure_reason = $2, refunded_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1 AND status NOT IN ('completed','refunded')
+       RETURNING wallet_id, user_id, total_charged, currency`,
+      [order.id, String(reason || "").slice(0, 500)],
+    );
+    if (!claimed.rows.length) {
+      await client.query("COMMIT");
+      return false;
+    }
+    const row = claimed.rows[0];
+    const walletId = row.wallet_id ?? order.wallet_id;
+    const userId = row.user_id ?? order.user_id ?? null;
+    if (amount > 0 && walletId) {
+      // 2) Ledger first (unique reference = replay guard), 3) then balance.
+      const ins = await client.query(
+        `INSERT INTO transactions
+           (business_id, user_id, amount, currency, status, reference, type, description,
+            transaction_type, wallet_id, direction)
+         VALUES ($1,$2,$3,$4,'success',$5,'credit',$6,'giftcard_buy_refund',$7,'credit')
+         ON CONFLICT (reference) DO NOTHING RETURNING id`,
+        [
+          order.business_id ?? null,
+          userId,
+          amount,
+          String(row.currency || order.currency || "NGN"),
+          `${order.reference}-REFUND`,
+          "Refund — gift card order cancelled by provider",
+          walletId,
+        ],
+      );
+      if (ins.rows.length) {
+        await client.query(
+          `UPDATE wallets SET balance = balance + $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
+          [amount, walletId],
+        );
+      }
+    }
+    await client.query("COMMIT");
+    return true;
+  } catch (e: any) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
 export async function processPrestmitGiftcardSync(): Promise<void> {
   if (!prestmit.isPrestmitConfigured()) return;
   try {
@@ -2120,7 +2190,7 @@ export async function processPrestmitGiftcardSync(): Promise<void> {
     }
     const buys = await query(
       `SELECT id, provider_reference FROM giftcard_buy_orders
-        WHERE provider = 'prestmit' AND status IN ('pending','processing') AND provider_reference IS NOT NULL
+        WHERE provider = 'prestmit' AND status IN ('pending','processing','failed') AND provider_reference IS NOT NULL
         ORDER BY created_at ASC LIMIT 25`,
     );
     for (const b of buys.rows) {
@@ -2135,11 +2205,19 @@ export async function processPrestmitGiftcardSync(): Promise<void> {
             const remote = await prestmit.fetchCardCodes(b.provider_reference);
             codes = remote?.cardCodes || remote?.codes || (Array.isArray(remote) ? remote : remote?.data || null) || null;
           } catch { /* codes may not be ready yet */ }
-          const order = await query(`SELECT user_id, business_id, giftcard_name FROM giftcard_buy_orders WHERE id = $1`, [b.id]);
-          await query(
-            `UPDATE giftcard_buy_orders SET status = 'completed', card_codes = COALESCE($2::jsonb, card_codes), settled_at = CURRENT_TIMESTAMP, provider_response = $3::jsonb, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+          const order = await query(`SELECT user_id, business_id, giftcard_name, status FROM giftcard_buy_orders WHERE id = $1`, [b.id]);
+          // A refunded order must NOT silently become "completed" — the user's
+          // money already went back; delivering codes now would be unpaid.
+          if (order.rows[0]?.status === "refunded") {
+            console.warn(`[giftcards] prestmit sync: ${b.provider_reference} reports completed AFTER refund — needs ops review`);
+            continue;
+          }
+          const upd = await query(
+            `UPDATE giftcard_buy_orders SET status = 'completed', card_codes = COALESCE($2::jsonb, card_codes), settled_at = CURRENT_TIMESTAMP, provider_response = $3::jsonb, updated_at = CURRENT_TIMESTAMP
+              WHERE id = $1 AND status NOT IN ('completed','refunded') RETURNING id`,
             [b.id, codes ? JSON.stringify(codes) : null, JSON.stringify(match)],
           );
+          if (!upd.rows.length) continue; // another writer (webhook) got there first
           try {
             await createNotification({
               businessId: String(order.rows[0]?.business_id || ""),
@@ -2152,24 +2230,37 @@ export async function processPrestmitGiftcardSync(): Promise<void> {
           } catch { /* best effort */ }
           // EMAIL — delivery confirmation with the full code set.
           await sendGiftcardBuyEmail(b.id, "completed").catch(() => {});
-        } else if (["FAILED", "REJECTED", "REFUNDED", "CANCELLED"].includes(status)) {
+        } else if (["CANCELLED", "CANCELED", "REFUNDED"].includes(status)) {
+          // FINAL failure — the recheck confirmed the order can never be
+          // fulfilled (and the provider has reversed its own ledger): return
+          // the user's money via the atomic claim-refund.
           const o = await query(`SELECT * FROM giftcard_buy_orders WHERE id = $1`, [b.id]);
           const order = o.rows[0];
-          if (order && order.status !== "failed") {
-            await creditWallet(order.wallet_id, Number(order.total_charged));
-            await insertTransaction({
-              userId: order.user_id, businessId: order.business_id, walletId: order.wallet_id,
-              reference: `${order.reference}-REFUND`, type: "credit", transactionType: "giftcard_buy_refund",
-              amount: Number(order.total_charged), currency: order.currency,
-              description: "Refund — gift card order failed (provider)",
+          if (!order) continue;
+          const refunded = await refundGiftcardBuyOrder(order, String(match.rejectionReason || match.failure_reason || `Provider status: ${status}`));
+          if (!refunded) continue; // already settled elsewhere
+          try {
+            await createNotification({
+              businessId: String(order.business_id || ""),
+              userId: String(order.user_id || ""),
+              type: "system", title: "Gift card order refunded",
+              message: `The recheck confirmed your ${order.giftcard_name || "gift card"} order could not be fulfilled. The full amount has been refunded to your wallet.`,
+              actionUrl: "/giftcards", actionType: "view_transaction",
+              metadata: { reference: order.reference }, isActionable: false, expiresInHours: 168,
             });
-            await query(
-              `UPDATE giftcard_buy_orders SET status = 'failed', failure_reason = $2, refunded_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
-              [b.id, String(match.rejectionReason || match.failure_reason || status).slice(0, 500)],
-            );
-            // EMAIL — refund notice.
-            await sendGiftcardBuyEmail(b.id, "refunded").catch(() => {});
-          }
+          } catch { /* best effort */ }
+          // EMAIL — refund notice.
+          await sendGiftcardBuyEmail(b.id, "refunded").catch(() => {});
+        } else if (["FAILED", "REJECTED"].includes(status)) {
+          // FAILED = initial failure AWAITING RECHECK — do NOT refund. Record
+          // the failure so the UI shows "under review"; the order stays in
+          // this sweep (failed is in the polled set) so a later recheck
+          // completion (Failed → Completed) or cancellation is still caught.
+          await query(
+            `UPDATE giftcard_buy_orders SET status = 'failed', failure_reason = $2, provider_response = $3::jsonb, updated_at = CURRENT_TIMESTAMP
+              WHERE id = $1 AND status IN ('pending','processing')`,
+            [b.id, String(match.rejectionReason || match.failure_reason || `Provider status: ${status}`).slice(0, 500), JSON.stringify(match)],
+          );
         }
       } catch { /* still unfulfilled — retry next sweep */ }
     }

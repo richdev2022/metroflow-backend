@@ -4,6 +4,7 @@ import { query, pool } from "../db";
 import { verifyPrestmitWebhook } from "../services/prestmit";
 import { creditWallet, insertTransaction } from "../features/personal/personal-utils";
 import { createNotification } from "../services/notifications";
+import { sendGiftcardBuyEmail } from "../services/giftcard-emails";
 import * as bitnob from "../services/providers/bitnob";
 
 /**
@@ -12,12 +13,21 @@ import * as bitnob from "../services/providers/bitnob";
  *  POST /webhook/prestmit — gift card trade outcomes.
  *      Headers: x-prestmit-signature = base64(HMAC_SHA256(PRESTMIT_WEBHOOK_SIGNING_KEY, raw body))
  *      Events: giftcard-trade.sell.approved | giftcard-trade.sell.rejected |
- *              giftcard-trade.buy.approved  | giftcard-trade.buy.rejected
+ *              giftcard-trade.buy.approved  | giftcard-trade.buy.rejected |
+ *              giftcard-trade.buy.cancelled (+ .completed/.failed/.canceled aliases)
  *
  *      sell.approved  → credit the user's NGN wallet with the payout.
  *      sell.rejected  → mark rejected (nothing to refund — nothing was charged).
- *      buy.approved   → mark completed (codes already fetched/attached).
- *      buy.rejected   → refund the buyer's wallet.
+ *
+ *      BUY lifecycle (Prestmit contract — recheck-aware):
+ *        Pending → Completed : straight success.
+ *        Pending → Failed    : initial failure, AWAITING RECHECK — mark failed,
+ *                              DO NOT refund (the outcome is not final yet).
+ *        Failed  → Completed : a recheck confirmed the purchase succeeded —
+ *                              complete the order and deliver codes.
+ *        Failed  → Cancelled : a recheck confirmed the purchase genuinely
+ *                              failed — refund the buyer's wallet. This is the
+ *                              ONLY buy event that moves money back.
  */
 
 function rawBody(req: Request): Buffer {
@@ -132,61 +142,130 @@ async function handleSellRejected(payload: any) {
   }
 }
 
-async function handleBuyOutcome(payload: any, approved: boolean) {
+/** Best-effort order lookup for buy-outcome events (uniqueId or reference). */
+async function findBuyOrder(payload: any) {
   const uniqueId = payload?.data?.uniqueIdentifier || payload?.uniqueIdentifier;
   const reference = payload?.data?.reference || payload?.reference;
   const r = await query(
     `SELECT * FROM giftcard_buy_orders WHERE (reference = $1 OR provider_reference = $1) LIMIT 1`,
     [uniqueId || reference].filter(Boolean),
   );
-  const order = r.rows[0];
+  return r.rows[0] ?? null;
+}
+
+/**
+ * buy.approved — the order is COMPLETE. Fires on BOTH paths Prestmit
+ * documents: Pending → Completed (straight success) and Failed → Completed
+ * (a recheck confirmed the purchase actually succeeded after an initial
+ * failure). Codes are attached best-effort; the guarded UPDATE makes duplicate
+ * deliveries and races with the reconciliation sweep idempotent — only the
+ * first writer notifies + emails.
+ */
+async function handleBuyApproved(payload: any) {
+  const order = await findBuyOrder(payload);
   if (!order) {
-    console.warn("[prestmit webhook] buy outcome for unknown order:", uniqueId || reference);
+    console.warn("[prestmit webhook] buy approved for unknown order:", payload?.data?.uniqueIdentifier || payload?.data?.reference);
     return;
   }
-  if (approved) {
-    // Try to attach the delivered codes immediately (best effort).
-    let codes = null;
-    if (order.provider_reference) {
-      try {
-        const { fetchCardCodes } = await import("../services/prestmit");
-        const remote = await fetchCardCodes(order.provider_reference);
-        codes = remote?.cardCodes || remote?.codes || (Array.isArray(remote) ? remote : remote?.data || null) || null;
-      } catch { /* codes arrive later via the codes endpoint */ }
-    }
-    await query(
-      `UPDATE giftcard_buy_orders
+  // MONEY SAFETY: an already-refunded order (cancelled earlier) must never be
+  // flipped to completed — the user's money is back out and the codes would
+  // be delivered unpaid. Contradictory evidence → leave for ops review.
+  if (order.status === "refunded") {
+    console.error(`[prestmit webhook] buy approved for REFUNDED order ${order.reference} — needs ops review`);
+    return;
+  }
+  // Try to attach the delivered codes immediately (best effort).
+  let codes = null;
+  if (order.provider_reference) {
+    try {
+      const { fetchCardCodes } = await import("../services/prestmit");
+      const remote = await fetchCardCodes(order.provider_reference);
+      codes = remote?.cardCodes || remote?.codes || (Array.isArray(remote) ? remote : remote?.data || null) || null;
+    } catch { /* codes arrive later via the codes endpoint */ }
+  }
+  const upd = await query(
+    `UPDATE giftcard_buy_orders
        SET status = 'completed',
            card_codes = COALESCE($2::jsonb, card_codes),
            provider_reference = COALESCE(NULLIF($3, ''), provider_reference),
+           provider_response = $4::jsonb,
+           settled_at = CURRENT_TIMESTAMP,
            updated_at = CURRENT_TIMESTAMP
-       WHERE id = $1 AND status != 'completed'`,
-      [order.id, codes ? JSON.stringify(codes) : null, String(reference || "")],
-    );
-    createNotification({
-      businessId: "", userId: order.user_id, type: "system", title: "Gift card delivered",
-      message: `Your ${order.giftcard_name || "gift card"} order is ready — open Gift Cards to view the codes.`,
-    }).catch(() => {});
-  } else {
-    // Refund
-    if (order.status !== "failed" && order.status !== "refunded") {
-      await creditWallet(order.wallet_id, Number(order.total_charged));
-      await insertTransaction({
-        userId: order.user_id, walletId: order.wallet_id,
-        reference: `${order.reference}-REFUND`, type: "credit", transactionType: "giftcard_buy_refund",
-        amount: Number(order.total_charged), currency: order.currency || "NGN",
-        description: "Refund — gift card order rejected",
-      });
-      await query(
-        `UPDATE giftcard_buy_orders SET status = 'refunded', refunded_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
-        [order.id],
-      );
-      createNotification({
-        businessId: "", userId: order.user_id, type: "system", title: "Gift card order refunded",
-        message: "The order was rejected and your wallet has been refunded in full.",
-      }).catch(() => {});
-    }
+     WHERE id = $1 AND status NOT IN ('completed','refunded')
+     RETURNING id`,
+    [order.id, codes ? JSON.stringify(codes) : null, String(payload?.data?.reference || payload?.reference || ""), JSON.stringify(payload ?? {})],
+  );
+  if (!upd.rows.length) return; // duplicate delivery — already completed
+  createNotification({
+    businessId: String(order.business_id || ""), userId: order.user_id, type: "system", title: "Gift card delivered",
+    message: `Your ${order.giftcard_name || "gift card"} order is ready — open Gift Cards to view the codes.`,
+  }).catch(() => {});
+  sendGiftcardBuyEmail(order.id, "completed").catch(() => {});
+}
+
+/**
+ * buy.rejected — provider status FAILED: the purchase failed the INITIAL
+ * processing pass and is awaiting Prestmit's recheck. Per the provider's
+ * contract the outcome is NOT final yet — NO refund here. The order lands on
+ * 'failed' (recheck-pending) and stays visible as "under review"; the
+ * reconciliation sweep keeps watching it until a later buy.approved
+ * (Failed → Completed) or buy.cancelled (Failed → Cancelled) settles it.
+ */
+async function handleBuyFailed(payload: any) {
+  const order = await findBuyOrder(payload);
+  if (!order) {
+    console.warn("[prestmit webhook] buy failed for unknown order:", payload?.data?.uniqueIdentifier || payload?.data?.reference);
+    return;
   }
+  if (order.status === "completed" || order.status === "refunded") {
+    // A final state already exists (a completion/cancellation beat this event
+    // in) — never regress a settled order on a late failure notice.
+    console.warn(`[prestmit webhook] buy failed ignored — order ${order.reference} already ${order.status}`);
+    return;
+  }
+  const reason = String(payload?.data?.rejectionReason || payload?.data?.reason || "Purchase could not be processed instantly — awaiting provider recheck");
+  const upd = await query(
+    `UPDATE giftcard_buy_orders
+       SET status = 'failed', failure_reason = $2, provider_response = $3::jsonb, updated_at = CURRENT_TIMESTAMP
+     WHERE id = $1 AND status IN ('pending','processing')
+     RETURNING id`,
+    [order.id, reason.slice(0, 500), JSON.stringify(payload ?? {})],
+  );
+  if (!upd.rows.length) return; // already failed (duplicate) or moved on
+  createNotification({
+    businessId: String(order.business_id || ""), userId: order.user_id, type: "system", title: "Gift card order under review",
+    message: `Your ${order.giftcard_name || "gift card"} purchase could not be completed instantly and is being rechecked by the provider. Your funds are on hold — we'll deliver the card or refund you as soon as the recheck concludes.`,
+  }).catch(() => {});
+  sendGiftcardBuyEmail(order.id, "failed").catch(() => {});
+}
+
+/**
+ * buy.cancelled — a recheck confirmed the purchase genuinely failed and can
+ * never be fulfilled. This is the FINAL failure state and the ONLY point at
+ * which funds may be returned: refund the buyer's wallet in full (atomic,
+ * replay-proof claim) and close the order out.
+ */
+async function handleBuyCancelled(payload: any) {
+  const order = await findBuyOrder(payload);
+  if (!order) {
+    console.warn("[prestmit webhook] buy cancelled for unknown order:", payload?.data?.uniqueIdentifier || payload?.data?.reference);
+    return;
+  }
+  if (order.status === "completed") {
+    // Contradiction: codes were delivered and charged — a cancellation must
+    // not pull money back for a fulfilled order. Leave for ops review.
+    console.error(`[prestmit webhook] buy cancelled for COMPLETED order ${order.reference} — needs ops review`);
+    return;
+  }
+  const reason = String(payload?.data?.rejectionReason || payload?.data?.reason || "Cancelled after provider recheck");
+    const { refundGiftcardBuyOrder } = await import("../features/personal/routes/giftcards");
+  const refunded = await refundGiftcardBuyOrder(order, reason);
+  if (!refunded) return; // duplicate delivery — refund already settled
+  createNotification({
+    businessId: String(order.business_id || ""), userId: order.user_id, type: "system", title: "Gift card order refunded",
+    message: `The recheck confirmed your ${order.giftcard_name || "gift card"} order could not be fulfilled. The full amount has been refunded to your wallet.`,
+  }).catch(() => {});
+  sendGiftcardBuyEmail(order.id, "refunded").catch(() => {});
 }
 
 /**
@@ -207,7 +286,10 @@ async function handlePrestmitWithdrawal(payload: any, approved: boolean) {
  *     summary: Prestmit webhook (gift card trades + withdrawals)
  *     description: >
  *       Public callback for Prestmit gift-card outcomes — sell approved /
- *       rejected (user trade settlement), buy outcomes (order codes) and
+ *       rejected (user trade settlement), the recheck-aware buy lifecycle
+ *       (approved = completed incl. Failed→Completed after a recheck;
+ *       rejected = FAILED awaiting recheck, funds NOT returned yet;
+ *       cancelled = recheck-confirmed final failure, wallet refunded) and
  *       withdrawal approved / rejected (partner-wallet payouts, reconciliation
  *       only). Signature-verified against the captured raw request body.
  *     tags: [Webhooks]
@@ -256,10 +338,16 @@ export async function prestmitWebhookHandler(req: Request, res: Response) {
         await handleSellRejected(payload);
         break;
       case "giftcard-trade.buy.approved":
-        await handleBuyOutcome(payload, true);
+      case "giftcard-trade.buy.completed":
+        await handleBuyApproved(payload);
         break;
       case "giftcard-trade.buy.rejected":
-        await handleBuyOutcome(payload, false);
+      case "giftcard-trade.buy.failed":
+        await handleBuyFailed(payload);
+        break;
+      case "giftcard-trade.buy.cancelled":
+      case "giftcard-trade.buy.canceled":
+        await handleBuyCancelled(payload);
         break;
       case "withdrawal-request.approved":
       case "withdrawal-request.cedis.approved":
@@ -271,6 +359,17 @@ export async function prestmitWebhookHandler(req: Request, res: Response) {
         break;
       default:
         console.log("[prestmit webhook] unhandled event:", event);
+        // Acknowledge but label honestly on the admin feed — we did NOT act
+        // on this event, so it must not read as "processed".
+        await logWebhookEvent({
+          provider: "prestmit",
+          eventType: event || "unknown",
+          reference: webhookReference(payload),
+          payload,
+          status: "ignored",
+          signatureValid,
+        });
+        return res.json({ success: true, ignored: event || "unknown" });
     }
     await logWebhookEvent({
       provider: "prestmit",

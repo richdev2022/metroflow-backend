@@ -11471,6 +11471,34 @@
         }
       }
     },
+    "/api/admin/esim/catalogue": {
+      "get": {
+        "summary": "Live eSIM Go catalogue with NGN pricing (admin view)",
+        "tags": [
+          "Admin eSIM"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "query",
+            "name": "country",
+            "schema": {
+              "type": "string"
+            },
+            "description": "ISO-2 destination filter"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Bundle list with USD + NGN prices (degraded-safe)"
+          }
+        }
+      }
+    },
     "/api/admin/auth/login": {
       "post": {
         "summary": "Admin login",

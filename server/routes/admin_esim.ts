@@ -491,4 +491,63 @@ router.put("/config", async (req, res) => {
   res.json({ success: true, data: { markup_pct: pct } });
 });
 
+// ---------------------------------------------------------------------------
+// Catalogue browser (NGN-priced, same mapping users see)
+// ---------------------------------------------------------------------------
+/**
+ * @openapi
+ * /admin/esim/catalogue:
+ *   get:
+ *     summary: Live eSIM Go catalogue with NGN pricing (admin view)
+ *     tags: [Admin eSIM]
+ *     security: [{ bearerAuth: [] }]
+ *     parameters:
+ *       - in: query
+ *         name: country
+ *         schema: { type: string }
+ *         description: ISO-2 destination filter
+ *     responses:
+ *       200:
+ *         description: Bundle list with USD + NGN prices (degraded-safe)
+ */
+router.get("/catalogue", async (req, res) => {
+  const configured = esimGo.isEsimGoConfigured();
+  if (!configured) {
+    return res.json({ success: true, data: { configured: false, degraded: false, bundles: [], markup_pct: null, fx_rate: null } });
+  }
+  try {
+    const bundles = await esimGo.catalogue();
+    const { getUsdNgnRate } = await import("../services/fx");
+    const pct = Number(await getSetting("esim_price_markup_pct", "10"));
+    const { rate } = await getUsdNgnRate();
+    const country = String(req.query.country || "").toUpperCase();
+    const rows = bundles
+      .filter((b) => !country || (b.countries || []).some((c) => String(c.iso || "").toUpperCase() === country))
+      .map((b) => {
+        const c0 = b.countries?.[0] || { iso: "GL", name: "Global", region: "Global" };
+        const priceNgn = Math.round(b.price * rate * (1 + (Number.isFinite(pct) ? pct : 10) / 100) * 100) / 100;
+        const unit = String(b.durationUnit || "day").toLowerCase();
+        const days = unit.startsWith("week") ? Number(b.duration) * 7 : unit.startsWith("month") ? Number(b.duration) * 30 : Number(b.duration || 0);
+        return {
+          name: b.name,
+          description: b.description,
+          countries: b.countries || [],
+          data_amount_mb: b.unlimited ? -1 : Number(b.dataAmount || 0),
+          validity_days: days,
+          unlimited: !!b.unlimited,
+          price_usd: b.price,
+          price_ngn: priceNgn,
+          currency: "NGN",
+          group: (b.groups || [])[0] || "",
+          country_code: String(c0.iso || "GL").toUpperCase(),
+          country_name: c0.name || "Global",
+          region: c0.region || "Global",
+        };
+      });
+    res.json({ success: true, data: { configured: true, degraded: false, bundles: rows, markup_pct: Number.isFinite(pct) ? pct : 10, fx_rate: rate, catalogue_size: bundles.length } });
+  } catch (e: any) {
+    res.json({ success: true, data: { configured: true, degraded: true, error: esimErr(e), bundles: [], markup_pct: null, fx_rate: null } });
+  }
+});
+
 export default router;

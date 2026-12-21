@@ -620,9 +620,40 @@ router.get("/sell/payout-methods", authenticateToken, async (_req, res) => {
 
 router.get("/sell/history", authenticateToken, checkSubscriptionStatus, async (req: AuthenticatedRequest, res) => {
   try {
+    // Search / status / date-range / pagination — the history screens (web +
+    // mobile) drive this with a toolbar; with NO params the behavior is the
+    // legacy "latest 100" so old clients keep working (pagination is additive).
+    const { search, status, startDate, endDate } = req.query as Record<string, string>;
+    const page = Math.max(1, Number(req.query?.page) || 1);
+    const limit = Math.min(100, Math.max(1, Number(req.query?.limit) || 100));
+    const offset = (page - 1) * limit;
+
+    const where: string[] = [`user_id = $1`];
+    const params: any[] = [req.user!.userId];
+    if (search && String(search).trim()) {
+      params.push(`%${String(search).trim()}%`);
+      where.push(`(COALESCE(provider_reference, '') ILIKE $${params.length} OR COALESCE(reference, '') ILIKE $${params.length} OR COALESCE(giftcard_name, '') ILIKE $${params.length})`);
+    }
+    if (status && String(status).trim()) {
+      const statuses = String(status).split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+      if (statuses.length) {
+        params.push(statuses);
+        where.push(`LOWER(status) = ANY($${params.length})`);
+      }
+    }
+    if (startDate) {
+      params.push(String(startDate));
+      where.push(`created_at >= $${params.length}::date`);
+    }
+    if (endDate) {
+      params.push(String(endDate));
+      where.push(`created_at < ($${params.length}::date + INTERVAL '1 day')`);
+    }
+
+    const count = await query(`SELECT COUNT(*)::int AS total FROM giftcard_sell_trades WHERE ${where.join(" AND ")}`, params);
     const rows = await query(
-      `SELECT * FROM giftcard_sell_trades WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`,
-      [req.user!.userId],
+      `SELECT * FROM giftcard_sell_trades WHERE ${where.join(" AND ")} ORDER BY created_at DESC LIMIT ${limit} OFFSET ${offset}`,
+      params,
     );
     const trades = rows.rows.map((t) => ({
       id: t.id,
@@ -633,13 +664,18 @@ router.get("/sell/history", authenticateToken, checkSubscriptionStatus, async (r
       rate: t.rate != null ? Number(t.rate) : null,
       payout_amount: Number(t.payout_amount),
       payout_method: t.payout_method,
+      currency: t.currency,
       status: t.status,
+      provider: t.provider,
       comments: t.comments,
       rejection_reason: t.rejection_reason,
       attachments: t.attachments,
       created_at: t.created_at,
+      credited_at: t.credited_at,
+      updated_at: t.updated_at,
     }));
-    res.json({ success: true, trades });
+    const total = count.rows[0]?.total || 0;
+    res.json({ success: true, trades, pagination: { total, page, limit, pages: Math.max(1, Math.ceil(total / limit)) } });
   } catch (e: any) {
     console.error("gc sell history error:", e?.message);
     res.status(500).json({ success: false, error: "Could not load your trades" });
@@ -1874,9 +1910,39 @@ router.post("/buy", authenticateToken, requirePersonalKyc(), checkSubscriptionSt
 
 router.get("/buy/history", authenticateToken, checkSubscriptionStatus, async (req: AuthenticatedRequest, res) => {
   try {
+    // Search / status / date-range / pagination — same contract as /sell/history;
+    // with NO params the behavior is the legacy "latest 100" (pagination is additive).
+    const { search, status, startDate, endDate } = req.query as Record<string, string>;
+    const page = Math.max(1, Number(req.query?.page) || 1);
+    const limit = Math.min(100, Math.max(1, Number(req.query?.limit) || 100));
+    const offset = (page - 1) * limit;
+
+    const where: string[] = [`user_id = $1`];
+    const params: any[] = [req.user!.userId];
+    if (search && String(search).trim()) {
+      params.push(`%${String(search).trim()}%`);
+      where.push(`(COALESCE(provider_reference, '') ILIKE $${params.length} OR COALESCE(reference, '') ILIKE $${params.length} OR COALESCE(giftcard_name, '') ILIKE $${params.length} OR COALESCE(giftcard_sku, '') ILIKE $${params.length})`);
+    }
+    if (status && String(status).trim()) {
+      const statuses = String(status).split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+      if (statuses.length) {
+        params.push(statuses);
+        where.push(`LOWER(status) = ANY($${params.length})`);
+      }
+    }
+    if (startDate) {
+      params.push(String(startDate));
+      where.push(`created_at >= $${params.length}::date`);
+    }
+    if (endDate) {
+      params.push(String(endDate));
+      where.push(`created_at < ($${params.length}::date + INTERVAL '1 day')`);
+    }
+
+    const count = await query(`SELECT COUNT(*)::int AS total FROM giftcard_buy_orders WHERE ${where.join(" AND ")}`, params);
     const rows = await query(
-      `SELECT * FROM giftcard_buy_orders WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`,
-      [req.user!.userId],
+      `SELECT * FROM giftcard_buy_orders WHERE ${where.join(" AND ")} ORDER BY created_at DESC LIMIT ${limit} OFFSET ${offset}`,
+      params,
     );
     const orders = rows.rows.map((o) => ({
       id: o.id,
@@ -1884,11 +1950,22 @@ router.get("/buy/history", authenticateToken, checkSubscriptionStatus, async (re
       giftcard_sku: o.giftcard_sku,
       quantity: Number(o.quantity),
       reference: o.provider_reference || o.reference,
+      card_price: o.card_price != null ? Number(o.card_price) : null,
+      fee: o.fee != null ? Number(o.fee) : null,
       total_charged: Number(o.total_charged),
+      currency: o.currency,
+      payment_method: o.payment_method,
       status: o.status,
+      provider: o.provider,
+      card_codes: o.card_codes ?? null,
+      failure_reason: o.failure_reason,
       created_at: o.created_at,
+      settled_at: o.settled_at,
+      updated_at: o.updated_at,
+      refunded_at: o.refunded_at,
     }));
-    res.json({ success: true, orders });
+    const total = count.rows[0]?.total || 0;
+    res.json({ success: true, orders, pagination: { total, page, limit, pages: Math.max(1, Math.ceil(total / limit)) } });
   } catch (e: any) {
     res.status(500).json({ success: false, error: "Could not load orders" });
   }

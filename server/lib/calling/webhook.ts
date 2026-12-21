@@ -1,6 +1,7 @@
 import { Router, type Request, type Response, type RequestHandler } from "express";
 import { WebhookReceiver } from "livekit-server-sdk";
 import { query } from "../../db";
+import { logWebhookEvent } from "../webhook-log";
 import { getLiveKitConfig } from "./livekit";
 import { getSocketServer } from "../socket";
 
@@ -26,7 +27,8 @@ import { getSocketServer } from "../socket";
  * Every validated LiveKit callback is recorded into squad_webhooks so the
  * Admin Console "Webhooks" screen shows the livekit provider in the unified
  * feed (same contract as the prestmit / bitnob / sogo / squad logging).
- * Logging must never break recording finalization — failures are swallowed.
+ * Delegates to the shared self-healing logger: failures degrade loudly
+ * instead of silently dropping events off the admin report.
  */
 async function logLivekitEvent(input: {
   eventType: string;
@@ -35,22 +37,17 @@ async function logLivekitEvent(input: {
   signatureValid?: boolean | null;
   error?: string | null;
 }): Promise<void> {
-  try {
-    await query(
-      `INSERT INTO squad_webhooks (event_type, payload, status, provider, reference, signature_valid, error)
-       VALUES ($1, $2::jsonb, $3, 'livekit', $4, $5, $6)`,
-      [
-        String(input.eventType || "unknown").slice(0, 160),
-        JSON.stringify(input.payload ?? {}),
-        input.status || "processed",
-        input.payload?.egressInfo?.egressId ? String(input.payload.egressInfo.egressId).slice(0, 160) : null,
-        input.signatureValid === undefined ? null : input.signatureValid,
-        input.error ? String(input.error).slice(0, 2000) : null,
-      ],
-    );
-  } catch (e: any) {
-    console.warn("[livekit webhook] failed to record event:", e?.message);
-  }
+  await logWebhookEvent({
+    provider: "livekit",
+    eventType: input.eventType,
+    reference: input.payload?.egressInfo?.egressId
+      ? String(input.payload.egressInfo.egressId).slice(0, 160)
+      : null,
+    payload: input.payload,
+    status: input.status,
+    signatureValid: input.signatureValid,
+    error: input.error,
+  });
 }
 
 export const livekitWebhookRouter = Router();

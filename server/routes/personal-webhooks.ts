@@ -52,41 +52,13 @@ function asJson(req: Request): any {
 // Webhook notification log — every personal webhook (accepted AND
 // signature-rejected) is recorded into squad_webhooks so the Admin Console
 // "Webhooks" screen shows ONE unified feed across squad / monnify /
-// flutterwave / prestmit / bitnob / stablecoin / sogo. Logging must never
-// break webhook processing, so every failure is swallowed with a warn.
+// flutterwave / prestmit / bitnob / stablecoin / sogo / livekit. Logging must
+// never break webhook processing, and it must never die silently either —
+// the shared logger self-heals column drift and degrades loudly.
 // ===========================================================================
 
-const WEBHOOK_LOG_STATUSES = ["processed", "duplicate", "ignored", "rejected", "failed"] as const;
-type WebhookLogStatus = (typeof WEBHOOK_LOG_STATUSES)[number];
-
-async function logWebhookEvent(input: {
-  provider: string;
-  eventType?: string | null;
-  reference?: string | null;
-  payload?: any;
-  status?: WebhookLogStatus;
-  signatureValid?: boolean | null;
-  error?: string | null;
-}): Promise<void> {
-  try {
-    const reference = String(input.reference || "").slice(0, 160) || null;
-    await query(
-      `INSERT INTO squad_webhooks (event_type, payload, status, provider, reference, signature_valid, error)
-       VALUES ($1, $2::jsonb, $3, $4, $5, $6, $7)`,
-      [
-        String(input.eventType || "unknown").slice(0, 160),
-        JSON.stringify(input.payload ?? {}),
-        WEBHOOK_LOG_STATUSES.includes((input.status || "processed") as WebhookLogStatus) ? input.status || "processed" : "processed",
-        String(input.provider || "unknown").slice(0, 40),
-        reference,
-        input.signatureValid === undefined ? null : input.signatureValid,
-        input.error ? String(input.error).slice(0, 2000) : null,
-      ],
-    );
-  } catch (e: any) {
-    console.warn(`[webhook log] failed to record ${input.provider} event:`, e?.message);
-  }
-}
+import { logWebhookEvent, type WebhookLogStatus } from "../lib/webhook-log";
+export { logWebhookEvent };
 
 /** Best-effort business reference from any provider payload shape. */
 function webhookReference(payload: any): string | null {
@@ -321,7 +293,18 @@ export async function prestmitWebhookHandler(req: Request, res: Response) {
   try {
     const raw = rawBody(req);
     const signature = req.headers["x-prestmit-signature"] as string | undefined;
-    if (!verifyPrestmitWebhook(raw, signature)) {
+    // MONEY-LIFECYCLE RESILIENCE. When PRESTMIT_WEBHOOK_SIGNING_KEY is not
+    // configured on the server (env drift during a redeploy), the old
+    // fail-closed path 401'd EVERY delivery — Prestmit exhausts its retries,
+    // stops calling us, and the admin Prestmit report freezes at its last
+    // event. Match the Bitnob handler: accept as UNVERIFIED (signature_valid
+    // = null → "Unverified" badge on the feed) with a loud warning, while a
+    // CONFIGURED secret with a BAD signature stays a hard 401 rejection.
+    if (!process.env.PRESTMIT_WEBHOOK_SIGNING_KEY) {
+      signatureValid = null;
+      payload = asJson(req);
+      console.error("[prestmit webhook] PRESTMIT_WEBHOOK_SIGNING_KEY not set — signature NOT verified; accepting as Unverified (set the key to re-enable signature enforcement)");
+    } else if (!verifyPrestmitWebhook(raw, signature)) {
       signatureValid = false;
       payload = asJson(req);
       console.warn("[prestmit webhook] signature verification failed");

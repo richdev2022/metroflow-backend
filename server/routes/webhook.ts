@@ -14,6 +14,7 @@ import { createNotification } from "../services/notifications";
 import { reverseFailedTransfer } from "../services/transfer";
 import { reconcileWithdrawalByTransferReference } from "../features/personal/split-pot-wallets";
 import { checkFundingLimit, rejectOverLimitFunding } from "../services/funding-limits";
+import { logWebhookEvent } from "../lib/webhook-log";
 
 const router = express.Router();
 
@@ -1638,15 +1639,14 @@ router.post("/", async (req, res) => {
             // Squad webhooks with zero validation.
             console.warn("Webhook rejected: no provider signature header present");
             // Record the forgery attempt on the admin webhook feed.
-            try {
-                await query(
-                    `INSERT INTO squad_webhooks (event_type, payload, status, provider, reference, signature_valid, error)
-                     VALUES ('unknown', $1::jsonb, 'rejected', 'unknown', NULL, FALSE, 'Missing signature header')`,
-                    [JSON.stringify(req.body ?? {})],
-                );
-            } catch (logErr: any) {
-                console.warn("webhook log insert failed:", logErr?.message);
-            }
+            await logWebhookEvent({
+                provider: "unknown",
+                eventType: "unknown",
+                payload: req.body ?? {},
+                status: "rejected",
+                signatureValid: false,
+                error: "Missing signature header",
+            });
             return res.status(401).send('Missing signature');
         }
 
@@ -1664,11 +1664,16 @@ router.post("/", async (req, res) => {
         const flwRef = event?.data?.tx_ref || event?.data?.reference;
         console.log(`${providerName} webhook: ${eventType || 'unknown'} | ref: ${flwRef || 'n/a'} | status: ${event?.data?.status || 'n/a'}`);
 
-        await query(
-            `INSERT INTO squad_webhooks (event_type, payload, provider, reference, signature_valid)
-             VALUES ($1, $2, $3, $4, TRUE)`,
-            [eventType, event, providerName, eventReference]
-        );
+        // Shared self-healing logger — degrades to base columns if the feed
+        // table drifts, so squad/monnify/flutterwave events never vanish.
+        await logWebhookEvent({
+            provider: providerName,
+            eventType: eventType || "unknown",
+            reference: eventReference,
+            payload: event,
+            status: "processed",
+            signatureValid: true,
+        });
 
         if (providerName === 'squad') {
             await handleSquadWebhook(event);
@@ -1683,15 +1688,14 @@ router.post("/", async (req, res) => {
         console.error("Webhook processing error:", error);
         // Record the processing failure on the admin webhook feed so the
         // provider retry is visible in the console.
-        try {
-            await query(
-                `INSERT INTO squad_webhooks (event_type, payload, status, provider, reference, signature_valid, error)
-                 VALUES ('unknown', $1::jsonb, 'failed', 'unknown', NULL, NULL, $2)`,
-                [JSON.stringify(req?.body ?? {}), String(error?.message || error).slice(0, 2000)],
-            );
-        } catch (logErr: any) {
-            console.warn("webhook failure log insert failed:", logErr?.message);
-        }
+        await logWebhookEvent({
+            provider: "unknown",
+            eventType: "unknown",
+            payload: req?.body ?? {},
+            status: "failed",
+            signatureValid: null,
+            error: error?.message || String(error),
+        });
         res.sendStatus(500);
     }
 });

@@ -4214,8 +4214,13 @@ const sendCSV = (res: any, data: any[], filename: string) => {
  */
 protectedRouter.get("/webhooks", async (req, res) => {
     try {
-        const { page = 1, limit = 10, provider, status, startDate, endDate, search } = req.query;
-        const offset = (Number(page) - 1) * Number(limit);
+        // Number-cast + clamp BEFORE the SQL LIMIT/OFFSET: query params arrive
+        // as strings, and some Postgres versions reject an untyped text
+        // parameter for LIMIT — the endpoint must never 500 on pagination.
+        const page = Math.max(1, Number(req.query.page) || 1);
+        const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 10));
+        const { provider, status, startDate, endDate, search } = req.query;
+        const offset = (page - 1) * limit;
         
         let queryStr = `SELECT * FROM squad_webhooks WHERE 1=1`;
         const params: any[] = [];
@@ -4297,9 +4302,9 @@ protectedRouter.get("/webhooks", async (req, res) => {
             provider_reports: reportRes.rows,
             pagination: {
                 total,
-                page: Number(page),
-                limit: Number(limit),
-                pages: Math.ceil(total / Number(limit))
+                page,
+                limit,
+                pages: Math.ceil(total / limit)
             }
         });
     } catch (error) {

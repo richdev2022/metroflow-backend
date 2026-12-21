@@ -22,6 +22,49 @@ import {
 } from "../giftcard-routing";
 import { upload } from "../../../middleware/upload";
 import { createNotification } from "../../../services/notifications";
+
+// ---------------------------------------------------------------------------
+// Catalog TTL cache — screen-open latency.
+//
+// Measured live (prod, 2026-12-21): GET /giftcards/sell/catalog costs 2.0-2.4s
+// PER REQUEST because it round-trips the provider (catalog + rates) on every
+// hit with zero caching, and every mobile/web screen open awaits it. Provider
+// card lists and rates barely move minute-to-minute, so the standard fix is a
+// short in-process TTL cache of the provider payload: the first caller pays
+// the provider round-trip, everyone else in the TTL window gets ~10ms, and on
+// a provider outage the last-known-good payload is served STALE instead of a
+// 502. Volatile knobs (sell fee percent) stay OUTSIDE the cache and are
+// re-applied per request.
+// ---------------------------------------------------------------------------
+type CatalogCacheEntry = { at: number; ttl: number; fresh: any; stale: any };
+const catalogCaches = new Map<string, CatalogCacheEntry>();
+
+async function cachedCatalog<T>(
+  key: string,
+  ttlMs: number,
+  producer: () => Promise<T>,
+): Promise<{ value: T; stale: boolean }> {
+  const hit = catalogCaches.get(key);
+  if (hit && Date.now() - hit.at < hit.ttl) return { value: hit.fresh as T, stale: false };
+  try {
+    const value = await producer();
+    catalogCaches.set(key, { at: Date.now(), ttl: ttlMs, fresh: value, stale: value });
+    return { value, stale: false };
+  } catch (e) {
+    // Provider down — serve the last-known-good payload rather than failing.
+    if (hit?.stale != null) {
+      console.warn(`[giftcards] ${key} producer failed (${e?.message}) — serving stale cache from ${new Date(hit.at).toISOString()}`);
+      return { value: hit.stale as T, stale: true };
+    }
+    throw e;
+  }
+}
+
+/** Test/ops hook: drop every catalog cache entry (specs mock the provider
+ *  modules per test — a shared TTL cache would leak payloads across cases). */
+export function resetCatalogCaches(): void {
+  catalogCaches.clear();
+}
 import { sendGiftcardBuyEmail, sendGiftcardSellEmail } from "../../../services/giftcard-emails";
 import { maybeApplyRoundUp } from "./roundup";
 
@@ -424,57 +467,62 @@ function normalizePrestmitSellEntry(s: any, categoryName?: string | null): any {
 router.get("/sell/catalog", authenticateToken, checkSubscriptionStatus, async (_req, res) => {
   try {
     if (!(await assertPersonalService(res, "giftcards"))) return;
+    // Fee percent stays OUTSIDE the TTL cache — it's an admin knob and must
+    // always reflect the current value.
     const { getPercent } = await import("../flags");
     const sellFeePercent = await getPercent("giftcard_sell_fee_percent", 5);
-    const chain = await lookupChain("sell");
-    let lastError: any = null;
+    const { value: payload, stale } = await cachedCatalog("sell-catalog:v1", 90_000, async () => {
+      const chain = await lookupChain("sell");
+      let lastError: any = null;
 
-    for (const provider of chain) {
-      try {
-        if (provider === "sogo") {
+      for (const provider of chain) {
+        try {
+          if (provider === "sogo") {
+            const started = Date.now();
+            // Rates are an ENHANCEMENT — a rates blip must never blank the whole
+            // catalogue (the "sell catalogue unavailable" production report).
+            const catalog = await sogo.giftcardSellCatalog();
+            const rates = await sogo.giftcardSellRates().catch((e: any) => {
+              console.warn("[giftcards] sell rates unavailable (catalog still served):", e?.message);
+              return null;
+            });
+            const rateBySlug = new Map<string, any>();
+            for (const r of Array.isArray(rates) ? rates : []) rateBySlug.set(String(r.slug), r.rates || r);
+            const giftcards = (catalog || []).map((entry: any) =>
+              normalizeSogoSellEntry({ ...entry, __rates: rateBySlug.get(String(entry.slug)) }));
+            await noteLookup("sogo", "sell", true, undefined, Date.now() - started);
+            return { provider, giftcards };
+          }
+
+          // ---- Prestmit sell catalog (unified shape) -------------------------
           const started = Date.now();
-          // Rates are an ENHANCEMENT — a rates blip must never blank the whole
-          // catalogue (the "sell catalogue unavailable" production report).
-          const catalog = await sogo.giftcardSellCatalog();
-          const rates = await sogo.giftcardSellRates().catch((e: any) => {
-            console.warn("[giftcards] sell rates unavailable (catalog still served):", e?.message);
-            return null;
-          });
-          const rateBySlug = new Map<string, any>();
-          for (const r of Array.isArray(rates) ? rates : []) rateBySlug.set(String(r.slug), r.rates || r);
-          const giftcards = (catalog || []).map((entry: any) =>
-            normalizeSogoSellEntry({ ...entry, __rates: rateBySlug.get(String(entry.slug)) }));
-          await noteLookup("sogo", "sell", true, undefined, Date.now() - started);
-          return res.json({ success: true, provider, sell_fee_percent: sellFeePercent, giftcards });
+          const data = await prestmit.sellRateCalculatorData();
+          const subs = data?.sellableGiftcards || [];
+          const cats = new Map<number, string>((data?.giftCardCategories || []).map((c: any) => [c.id, c.name]));
+          const giftcards = subs
+            .filter((s: any) => s?.id != null)
+            .map((s: any) => normalizePrestmitSellEntry(s, cats.get(Number(s.category_id ?? s.categoryId ?? -1))));
+          await noteLookup("prestmit", "sell", true, undefined, Date.now() - started);
+          return {
+            provider,
+            giftcards,
+            rate_conversions: data?.rateConversions || null,
+            payout_methods: data?.sellGiftcardPayoutMethods || null,
+          };
+        } catch (e: any) {
+          lastError = e;
+          console.warn(`[giftcards] sell catalog on ${provider} failed — ${e?.message}; trying next provider`);
+          await noteLookup(provider, "sell", false, e?.message);
         }
-
-        // ---- Prestmit sell catalog (unified shape) -------------------------
-        const started = Date.now();
-        const data = await prestmit.sellRateCalculatorData();
-        const subs = data?.sellableGiftcards || [];
-        const cats = new Map<number, string>((data?.giftCardCategories || []).map((c: any) => [c.id, c.name]));
-        const giftcards = subs
-          .filter((s: any) => s?.id != null)
-          .map((s: any) => normalizePrestmitSellEntry(s, cats.get(Number(s.category_id ?? s.categoryId ?? -1))));
-        await noteLookup("prestmit", "sell", true, undefined, Date.now() - started);
-        return res.json({
-          success: true,
-          provider,
-          sell_fee_percent: sellFeePercent,
-          giftcards,
-          rate_conversions: data?.rateConversions || null,
-          payout_methods: data?.sellGiftcardPayoutMethods || null,
-        });
-      } catch (e: any) {
-        lastError = e;
-        console.warn(`[giftcards] sell catalog on ${provider} failed — ${e?.message}; trying next provider`);
-        await noteLookup(provider, "sell", false, e?.message);
       }
-    }
-    console.error("gc sell catalog error:", lastError?.message);
-    res.status(502).json({
-      success: false,
-      error: userSafeErr(lastError ? sogo.sogoErr(lastError) : "No gift card sell provider is currently available"),
+      console.error("gc sell catalog error:", lastError?.message);
+      throw lastError || new Error("No gift card sell provider is currently available");
+    });
+    res.json({
+      success: true,
+      sell_fee_percent: sellFeePercent,
+      ...payload,
+      ...(stale ? { catalog_cached: "stale" } : {}),
     });
   } catch (e: any) {
     console.error("gc sell catalog error:", e?.message);
@@ -1314,58 +1362,102 @@ async function buildBuyCatalogPage(provider: RealProvider, allCards: BuyCatalogE
 router.get("/buy/catalog", authenticateToken, checkSubscriptionStatus, async (req, res) => {
   try {
     if (!(await assertPersonalService(res, "giftcards"))) return;
-    const chain = await lookupChain("buy");
-    let lastError: any = null;
 
-    for (const provider of chain) {
-      try {
-        if (provider === "sogo") {
+    // SCREEN-OPEN FAST PATH — the exact shape every client requests when the
+    // gift card screen opens (no search, first page, default filters). That
+    // request is served through the TTL cache so the 1.5-2s provider
+    // round-trip is paid once per minute per country instead of once per user
+    // tap; every other (filtered/searched/paged) shape runs the live chain.
+    const cc = String(req.query.countryCode || "").trim().toUpperCase();
+    const isScreenOpenShape =
+      !String(req.query.search || "").trim() &&
+      String(req.query.status || "all") === "all" &&
+      String(req.query.sort || "default") === "default" &&
+      (Number(req.query.page) || 1) <= 1;
+
+    const runChain = async (): Promise<Record<string, any>> => {
+      const chain = await lookupChain("buy");
+      let lastError: any = null;
+
+      for (const provider of chain) {
+        try {
+          if (provider === "sogo") {
+            const started = Date.now();
+            // Sogo REQUIRES country_code on /buy/products — pass the picked
+            // region (the pipeline filters regions locally as well); search is
+            // ALSO applied server-side by sogo AND re-applied locally so the
+            // exact same filter/sort/pagination contract serves both providers.
+            const scc = String(req.query.countryCode || "").trim().toUpperCase();
+            const raw = await sogo.giftcardBuyProducts({
+              country_code: scc || undefined,
+              search: String(req.query.search || "").trim() || undefined,
+              page: 1,
+            });
+            const products: any[] = Array.isArray(raw) ? raw : (raw?.data || raw?.products || []);
+            const giftcards: BuyCatalogEntry[] = products.map((p: any) => ({
+              sku: String(p.product_id),
+              provider: "sogo",
+              title: p.product_name || p.brand_name || `Product ${p.product_id}`,
+              brand: p.brand_name || null,
+              description: p.redeem_instruction?.concise || null,
+              image: (p.logo_urls || [])[0] || null,
+              min_price: p.min_recipient_denomination != null ? Number(p.min_recipient_denomination) : (p.fixed_recipient_denominations?.[0] != null ? Number(p.fixed_recipient_denominations[0]) : 0),
+              max_price: p.max_recipient_denomination != null ? Number(p.max_recipient_denomination) : (p.fixed_recipient_denominations?.slice(-1)?.[0] != null ? Number(p.fixed_recipient_denominations.slice(-1)[0]) : 0),
+              denomination_type: p.denomination_type || null,
+              denominations: p.fixed_recipient_denominations || [],
+              currency: p.currency_code || "USD",
+              currency_symbol: null,
+              categories: p.category_name ? [String(p.category_name)] : [],
+              // Rows WITHOUT region data ADOPT the picked country — the same
+              // semantics as the sell flow (a provider row without a country
+              // list can never silently vanish under a region filter).
+              regions: p.country_code
+                ? [{ name: String(p.country_name || p.country_code), code: String(p.country_code).toUpperCase() }]
+                : (scc ? [{ name: scc, code: scc }] : []),
+              pre_order: false,
+              availability: "available" as BuyAvailability,
+              category: p.category_name || null,
+              country_code: p.country_code || null,
+              country_name: p.country_name || null,
+              country_flag_url: p.country_flag_url || null,
+            }));
+            const pageData = await buildBuyCatalogPage(provider, giftcards, req);
+            await noteLookup("sogo", "buy", true, undefined, Date.now() - started);
+            return {
+              provider,
+              enabled: true,
+              payment_methods: ["NAIRA"],
+              giftcards: pageData.cards,
+              page: pageData.page,
+              per_page: pageData.perPage,
+              total: pageData.total,
+              total_pages: pageData.totalPages,
+              meta: {
+                current_page: pageData.page,
+                per_page: pageData.perPage,
+                from: pageData.from,
+                to: pageData.to,
+                last_page: pageData.totalPages,
+                total: pageData.total,
+              },
+              applied: pageData.applied,
+            };
+          }
+
+          // ---- Prestmit buy catalog (legacy response shape preserved) -------
           const started = Date.now();
-          // Sogo REQUIRES country_code on /buy/products — pass the picked
-          // region (the pipeline filters regions locally as well); search is
-          // ALSO applied server-side by sogo AND re-applied locally so the
-          // exact same filter/sort/pagination contract serves both providers.
-          const cc = String(req.query.countryCode || "").trim().toUpperCase();
-          const raw = await sogo.giftcardBuyProducts({
-            country_code: cc || undefined,
-            search: String(req.query.search || "").trim() || undefined,
-            page: 1,
-          });
-          const products: any[] = Array.isArray(raw) ? raw : (raw?.data || raw?.products || []);
-          const giftcards: BuyCatalogEntry[] = products.map((p: any) => ({
-            sku: String(p.product_id),
-            provider: "sogo",
-            title: p.product_name || p.brand_name || `Product ${p.product_id}`,
-            brand: p.brand_name || null,
-            description: p.redeem_instruction?.concise || null,
-            image: (p.logo_urls || [])[0] || null,
-            min_price: p.min_recipient_denomination != null ? Number(p.min_recipient_denomination) : (p.fixed_recipient_denominations?.[0] != null ? Number(p.fixed_recipient_denominations[0]) : 0),
-            max_price: p.max_recipient_denomination != null ? Number(p.max_recipient_denomination) : (p.fixed_recipient_denominations?.slice(-1)?.[0] != null ? Number(p.fixed_recipient_denominations.slice(-1)[0]) : 0),
-            denomination_type: p.denomination_type || null,
-            denominations: p.fixed_recipient_denominations || [],
-            currency: p.currency_code || "USD",
-            currency_symbol: null,
-            categories: p.category_name ? [String(p.category_name)] : [],
-            // Rows WITHOUT region data ADOPT the picked country — the same
-            // semantics as the sell flow (a provider row without a country
-            // list can never silently vanish under a region filter).
-            regions: p.country_code
-              ? [{ name: String(p.country_name || p.country_code), code: String(p.country_code).toUpperCase() }]
-              : (cc ? [{ name: cc, code: cc }] : []),
-            pre_order: false,
-            availability: "available" as BuyAvailability,
-            category: p.category_name || null,
-            country_code: p.country_code || null,
-            country_name: p.country_name || null,
-            country_flag_url: p.country_flag_url || null,
-          }));
-          const pageData = await buildBuyCatalogPage(provider, giftcards, req);
-          await noteLookup("sogo", "buy", true, undefined, Date.now() - started);
-          return res.json({
-            success: true,
+          const allCards = await loadPrestmitBuyCatalog();
+          const pageData = await buildBuyCatalogPage(provider, allCards, req);
+          // Config V2 is the CURRENT endpoint (plain /config is deprecated by
+          // Prestmit) — fall back to v1 for accounts that have not been
+          // migrated; a config failure must NOT blank the catalog.
+          const cfg = await prestmit.buyConfigV2().catch(() => prestmit.buyConfig().catch(() => null));
+          await noteLookup("prestmit", "buy", true, undefined, Date.now() - started);
+          return {
             provider,
-            enabled: true,
-            payment_methods: ["NAIRA"],
+            enabled: cfg ? cfg.enabled !== false : true,
+            payment_methods: cfg?.paymentMethods || ["NAIRA", "CEDIS"],
+            payment_methods_all: cfg?.paymentMethodsAll || cfg?.paymentMethodsAvailability || null,
             giftcards: pageData.cards,
             page: pageData.page,
             per_page: pageData.perPage,
@@ -1380,50 +1472,22 @@ router.get("/buy/catalog", authenticateToken, checkSubscriptionStatus, async (re
               total: pageData.total,
             },
             applied: pageData.applied,
-          });
+          };
+        } catch (e: any) {
+          lastError = e;
+          console.warn(`[giftcards] buy catalog on ${provider} failed — ${e?.message}; trying next provider`);
+          await noteLookup(provider, "buy", false, e?.message);
         }
-
-        // ---- Prestmit buy catalog (legacy response shape preserved) -------
-        const started = Date.now();
-        const allCards = await loadPrestmitBuyCatalog();
-        const pageData = await buildBuyCatalogPage(provider, allCards, req);
-        // Config V2 is the CURRENT endpoint (plain /config is deprecated by
-        // Prestmit) — fall back to v1 for accounts that have not been
-        // migrated; a config failure must NOT blank the catalog.
-        const cfg = await prestmit.buyConfigV2().catch(() => prestmit.buyConfig().catch(() => null));
-        await noteLookup("prestmit", "buy", true, undefined, Date.now() - started);
-        return res.json({
-          success: true,
-          provider,
-          enabled: cfg ? cfg.enabled !== false : true,
-          payment_methods: cfg?.paymentMethods || ["NAIRA", "CEDIS"],
-          payment_methods_all: cfg?.paymentMethodsAll || cfg?.paymentMethodsAvailability || null,
-          giftcards: pageData.cards,
-          page: pageData.page,
-          per_page: pageData.perPage,
-          total: pageData.total,
-          total_pages: pageData.totalPages,
-          meta: {
-            current_page: pageData.page,
-            per_page: pageData.perPage,
-            from: pageData.from,
-            to: pageData.to,
-            last_page: pageData.totalPages,
-            total: pageData.total,
-          },
-          applied: pageData.applied,
-        });
-      } catch (e: any) {
-        lastError = e;
-        console.warn(`[giftcards] buy catalog on ${provider} failed — ${e?.message}; trying next provider`);
-        await noteLookup(provider, "buy", false, e?.message);
       }
+      console.error("gc buy catalog error:", lastError?.message);
+      throw lastError || new Error("No gift card buy provider is currently available");
+    };
+
+    if (isScreenOpenShape) {
+      const { value: payload, stale } = await cachedCatalog(`buy-catalog:v1:${cc || "_"}`, 60_000, runChain);
+      return res.json({ success: true, ...(stale ? { catalog_cached: "stale" } : {}), ...payload });
     }
-    console.error("gc buy catalog error:", lastError?.message);
-    res.status(502).json({
-      success: false,
-      error: userSafeErr(lastError ? prestmit.prestmitErr(lastError) : "No gift card buy provider is currently available"),
-    });
+    return res.json({ success: true, ...(await runChain()) });
   } catch (e: any) {
     console.error("gc buy catalog error:", e?.message);
     res.status(502).json({ success: false, error: userSafeErr(sogo.sogoErr(e)) });
@@ -1457,92 +1521,102 @@ router.get("/buy/currencies", authenticateToken, async (_req, res) => {
  * whole buy flow.
  */
 router.get("/buy/countries", authenticateToken, checkSubscriptionStatus, async (_req, res) => {
-  const chain = await lookupChain("buy");
-  let lastError: any = null;
-  for (const provider of chain) {
-    try {
-      if (provider === "sogo") {
-        const countries = await sogo.giftcardBuyCountries();
-        return res.json({ success: true, provider, countries });
-      }
-      // Prestmit — the authoritative country list lives in BUY CONFIG V2
-      // (`countries[]` — the endpoint Prestmit documents for building the
-      // product selector: name, code, flag, currency). The catalog's region
-      // objects are merged in as a SECONDARY source for accounts whose config
-      // lacks the key. BOTH sources coming up empty is treated as a provider
-      // FAILURE so the failover chain can move on — a quiet 200 with
-      // `countries: []` here is what blanked the buy country picker after the
-      // Prestmit switch.
-      const cfg = await prestmit.buyConfigV2().catch(() => prestmit.buyConfig().catch(() => null));
-      const seen = new Map<string, any>();
-      const addCountry = (codeRaw: any, name: string | null, extra: any = {}) => {
-        const code = String(codeRaw ?? "").trim().toUpperCase();
-        if (!code || seen.has(code)) return;
-        // "Global" (config-v2 `gl`) is a region placeholder, not a country —
-        // it keeps the provider's globe emoji instead of a flag derived from
-        // the 2-char code (which would render Greenland's 🇬🇱).
-        const isGlobal = code === "GL" || code === "GLOBAL";
-        const iso2 = isGlobal ? "" : (String(extra.iso2 || "").toUpperCase() || (/^[A-Z]{2}$/.test(code) ? code : ""));
-        const providedFlag = extra.flag ? String(extra.flag) : null;
-        const derivedFlag = iso2 ? iso2.replace(/./g, (ch) => String.fromCodePoint(0x1f1e6 + ch.charCodeAt(0) - 65)) : null;
-        // A bare globe emoji carries no country information — only Global keeps it.
-        const flag = providedFlag && providedFlag !== "🌐" ? providedFlag : (isGlobal ? (providedFlag || "🌐") : derivedFlag);
-        seen.set(code, {
-          country_code: code,
-          country_name: String(name || code),
-          // Unified-shape aliases — clients render one component for either
-          // provider (the sell picker ships code/label/iso2/flag/currency).
-          code,
-          label: String(name || code),
-          iso2: iso2 || null,
-          flag: flag || null,
-          currency: extra.currency || null,
-          currency_symbol: extra.currency_symbol || null,
-        });
-      };
-      // 1) CONFIG countries[] — rows { name, code, flag, currency:{currency, symbol, code} }
-      for (const c of Array.isArray(cfg?.countries) ? cfg.countries : []) {
-        addCountry(
-          c?.code || c?.country_code || c?.iso2,
-          c?.name || c?.country_name || null,
-          {
-            flag: c?.flag ? String(c.flag) : null,
-            currency: c?.currency?.code ? String(c.currency.code).toUpperCase()
-              : (typeof c?.currency === "string" && c.currency ? c.currency.toUpperCase() : null),
-            currency_symbol: c?.currency?.symbol || null,
-          },
-        );
-      }
-      // 2) CONFIG availableGiftCards[].regions — region objects on the config catalog
-      for (const c of Array.isArray(cfg?.availableGiftCards) ? cfg.availableGiftCards : []) {
-        for (const r of Array.isArray(c?.regions) ? c.regions : []) {
-          addCountry(r?.code, r?.name || null);
-        }
-      }
-      // 3) CATALOG — regions from fetch-buyable-giftcards (bounded pages; the
-      // config response above already proves the provider is alive, so page
-      // errors are swallowed instead of aborting the merged list).
-      for (let p = 1; p <= 3; p++) {
-        const pageData = await prestmit.fetchBuyableGiftcards({ page: p, perPage: 25 }).catch(() => null);
-        const cards = pageData?.data || [];
-        for (const c of cards || []) {
-          for (const r of c.regions || []) {
-            addCountry(r?.code, r?.name || null);
+  // Country lists change rarely — 5-minute TTL cache turns the 1.4s provider
+  // round-trip into a near-instant hit for every screen open (stale served on
+  // provider outages rather than blanking the picker).
+  try {
+    const { value: payload, stale } = await cachedCatalog("buy-countries:v1", 300_000, async () => {
+      const chain = await lookupChain("buy");
+      let lastError: any = null;
+      for (const provider of chain) {
+        try {
+          if (provider === "sogo") {
+            const countries = await sogo.giftcardBuyCountries();
+            return { provider, countries };
           }
+          // Prestmit — the authoritative country list lives in BUY CONFIG V2
+          // (`countries[]` — the endpoint Prestmit documents for building the
+          // product selector: name, code, flag, currency). The catalog's region
+          // objects are merged in as a SECONDARY source for accounts whose config
+          // lacks the key. BOTH sources coming up empty is treated as a provider
+          // FAILURE so the failover chain can move on — a quiet 200 with
+          // `countries: []` here is what blanked the buy country picker after the
+          // Prestmit switch.
+          const cfg = await prestmit.buyConfigV2().catch(() => prestmit.buyConfig().catch(() => null));
+          const seen = new Map<string, any>();
+          const addCountry = (codeRaw: any, name: string | null, extra: any = {}) => {
+            const code = String(codeRaw ?? "").trim().toUpperCase();
+            if (!code || seen.has(code)) return;
+            // "Global" (config-v2 `gl`) is a region placeholder, not a country —
+            // it keeps the provider's globe emoji instead of a flag derived from
+            // the 2-char code (which would render Greenland's 🇬🇱).
+            const isGlobal = code === "GL" || code === "GLOBAL";
+            const iso2 = isGlobal ? "" : (String(extra.iso2 || "").toUpperCase() || (/^[A-Z]{2}$/.test(code) ? code : ""));
+            const providedFlag = extra.flag ? String(extra.flag) : null;
+            const derivedFlag = iso2 ? iso2.replace(/./g, (ch) => String.fromCodePoint(0x1f1e6 + ch.charCodeAt(0) - 65)) : null;
+            // A bare globe emoji carries no country information — only Global keeps it.
+            const flag = providedFlag && providedFlag !== "🌐" ? providedFlag : (isGlobal ? (providedFlag || "🌐") : derivedFlag);
+            seen.set(code, {
+              country_code: code,
+              country_name: String(name || code),
+              // Unified-shape aliases — clients render one component for either
+              // provider (the sell picker ships code/label/iso2/flag/currency).
+              code,
+              label: String(name || code),
+              iso2: iso2 || null,
+              flag: flag || null,
+              currency: extra.currency || null,
+              currency_symbol: extra.currency_symbol || null,
+            });
+          };
+          // 1) CONFIG countries[] — rows { name, code, flag, currency:{currency, symbol, code} }
+          for (const c of Array.isArray(cfg?.countries) ? cfg.countries : []) {
+            addCountry(
+              c?.code || c?.country_code || c?.iso2,
+              c?.name || c?.country_name || null,
+              {
+                flag: c?.flag ? String(c.flag) : null,
+                currency: c?.currency?.code ? String(c.currency.code).toUpperCase()
+                  : (typeof c?.currency === "string" && c.currency ? c.currency.toUpperCase() : null),
+                currency_symbol: c?.currency?.symbol || null,
+              },
+            );
+          }
+          // 2) CONFIG availableGiftCards[].regions — region objects on the config catalog
+          for (const c of Array.isArray(cfg?.availableGiftCards) ? cfg.availableGiftCards : []) {
+            for (const r of Array.isArray(c?.regions) ? c.regions : []) {
+              addCountry(r?.code, r?.name || null);
+            }
+          }
+          // 3) CATALOG — regions from fetch-buyable-giftcards (bounded pages; the
+          // config response above already proves the provider is alive, so page
+          // errors are swallowed instead of aborting the merged list).
+          for (let p = 1; p <= 3; p++) {
+            const pageData = await prestmit.fetchBuyableGiftcards({ page: p, perPage: 25 }).catch(() => null);
+            const cards = pageData?.data || [];
+            for (const c of cards || []) {
+              for (const r of c.regions || []) {
+                addCountry(r?.code, r?.name || null);
+              }
+            }
+            const lastPage = Number(pageData?.meta?.last_page || 1);
+            if (p >= lastPage) break;
+          }
+          const countries = Array.from(seen.values());
+          if (!countries.length) throw new Error("prestmit buy countries unavailable");
+          return { provider, countries };
+        } catch (e: any) {
+          lastError = e;
+          await noteLookup(provider, "buy", false, e?.message);
         }
-        const lastPage = Number(pageData?.meta?.last_page || 1);
-        if (p >= lastPage) break;
       }
-      const countries = Array.from(seen.values());
-      if (!countries.length) throw new Error("prestmit buy countries unavailable");
-      return res.json({ success: true, provider, countries });
-    } catch (e: any) {
-      lastError = e;
-      await noteLookup(provider, "buy", false, e?.message);
-    }
+      console.error("gc buy countries error:", lastError?.message);
+      throw lastError || new Error("No gift card buy provider is currently available");
+    });
+    return res.json({ success: true, ...(stale ? { catalog_cached: "stale" } : {}), ...payload });
+  } catch (e: any) {
+    return res.status(502).json({ success: false, error: userSafeErr(prestmit.prestmitErr(e)) });
   }
-  console.error("gc buy countries error:", lastError?.message);
-  res.status(502).json({ success: false, error: userSafeErr(lastError ? prestmit.prestmitErr(lastError) : "No gift card buy provider is currently available") });
 });
 
 /**

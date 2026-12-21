@@ -125,7 +125,7 @@ import { query } from "../db";
 import * as sogo from "../services/sogo";
 import * as prestmit from "../services/prestmit";
 import { invalidateRoutingCaches } from "../features/personal/giftcard-routing";
-import giftcardRouter, { resetBuyCatalogCaches } from "../features/personal/routes/giftcards";
+import giftcardRouter, { resetBuyCatalogCaches, resetCatalogCaches } from "../features/personal/routes/giftcards";
 
 const OLD_ENV = process.env;
 
@@ -160,6 +160,7 @@ beforeEach(() => {
   (query as any).mockClear?.();
   invalidateRoutingCaches();
   resetBuyCatalogCaches();
+  resetCatalogCaches();
 });
 
 afterEach(async () => {

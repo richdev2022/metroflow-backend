@@ -103,7 +103,7 @@ vi.mock("../features/personal/provider-routing", () => ({
 import * as prestmit from "../services/prestmit";
 import * as sogo from "../services/sogo";
 import { invalidateRoutingCaches } from "../features/personal/giftcard-routing";
-import giftcardRouter, { resetBuyCatalogCaches } from "../features/personal/routes/giftcards";
+import giftcardRouter, { resetBuyCatalogCaches, resetCatalogCaches } from "../features/personal/routes/giftcards";
 
 type CallFn = ((path: string, init?: RequestInit) => Promise<{ status: number; body: any }>) & { close: () => Promise<void> };
 
@@ -191,6 +191,7 @@ function mockCatalog() {
 
 beforeEach(() => {
   resetBuyCatalogCaches();
+  resetCatalogCaches();
   invalidateRoutingCaches();
   mockCatalog();
 });

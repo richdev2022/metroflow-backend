@@ -170,7 +170,7 @@ async function handleBuyApproved(payload: any) {
   );
   if (!upd.rows.length) return; // duplicate delivery — already completed
   createNotification({
-    businessId: String(order.business_id || ""), userId: order.user_id, type: "system", title: "Gift card delivered",
+    businessId: order.business_id || null, userId: order.user_id, type: "system", title: "Gift card delivered",
     message: `Your ${order.giftcard_name || "gift card"} order is ready — open Gift Cards to view the codes.`,
   }).catch(() => {});
   sendGiftcardBuyEmail(order.id, "completed").catch(() => {});
@@ -206,7 +206,7 @@ async function handleBuyFailed(payload: any) {
   );
   if (!upd.rows.length) return; // already failed (duplicate) or moved on
   createNotification({
-    businessId: String(order.business_id || ""), userId: order.user_id, type: "system", title: "Gift card order under review",
+    businessId: order.business_id || null, userId: order.user_id, type: "system", title: "Gift card order under review",
     message: `Your ${order.giftcard_name || "gift card"} purchase could not be completed instantly and is being rechecked by the provider. Your funds are on hold — we'll deliver the card or refund you as soon as the recheck concludes.`,
   }).catch(() => {});
   sendGiftcardBuyEmail(order.id, "failed").catch(() => {});
@@ -235,7 +235,7 @@ async function handleBuyCancelled(payload: any) {
   const refunded = await refundGiftcardBuyOrder(order, reason);
   if (!refunded) return; // duplicate delivery — refund already settled
   createNotification({
-    businessId: String(order.business_id || ""), userId: order.user_id, type: "system", title: "Gift card order refunded",
+    businessId: order.business_id || null, userId: order.user_id, type: "system", title: "Gift card order refunded",
     message: `The recheck confirmed your ${order.giftcard_name || "gift card"} order could not be fulfilled. The full amount has been refunded to your wallet.`,
   }).catch(() => {});
   sendGiftcardBuyEmail(order.id, "refunded").catch(() => {});
@@ -1436,7 +1436,7 @@ async function handleSogoGiftcardBuy(tx: any) {
     );
     try {
       await createNotification({
-        businessId: String(order.business_id || ""), userId: String(order.user_id),
+        businessId: order.business_id || null, userId: String(order.user_id),
         type: "system", title: "Your gift card is ready",
         message: `Your ${order.giftcard_name || "gift card"} purchase has arrived. Open the app to view the code.`,
         actionUrl: "/giftcards", actionType: "view_transaction",
@@ -1480,7 +1480,7 @@ async function handleSogoGiftcardSell(tx: any) {
     );
     try {
       await createNotification({
-        businessId: String(trade.business_id || ""), userId: String(trade.user_id),
+        businessId: trade.business_id || null, userId: String(trade.user_id),
         type: "credit", title: "Gift card sale approved",
         message: `₦${net.toLocaleString()} has been credited for your ${trade.giftcard_name || "gift card"} sale.`,
         actionUrl: "/giftcards", actionType: "view_transaction",
@@ -1778,7 +1778,7 @@ async function notifyEsimUser(order: any, title: string, message: string): Promi
   try {
     const { createNotification } = await import("../services/notifications");
     await createNotification({
-      businessId: String(order.business_id || ""),
+      businessId: order.business_id || null,
       userId: String(order.user_id),
       type: "system", title, message,
       actionUrl: "/esim", actionType: "view_order",

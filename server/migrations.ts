@@ -120,12 +120,19 @@ export async function runPostInitializeMigrations(): Promise<void> {
     // shows them as "unverified".
     await query(`UPDATE squad_webhooks SET signature_valid = TRUE WHERE signature_valid IS NULL`);
   });
+  // Notifications for PERSONAL users: business_id must be NULLABLE. The gift
+  // card / wallet webhook paths call createNotification with business_id NULL
+  // for personal users — a NOT NULL constraint (older installs built from the
+  // original db.ts definition) made every personal notification insert throw
+  // 23503 and the swallowed error left the table empty. Idempotent.
+  await step("notifications-personal-support", async () => {
+    await query(`ALTER TABLE notifications ALTER COLUMN business_id DROP NOT NULL`);
+  });
   // Chat for PERSONAL users: conversations + blocks are no longer business-
   // bound. business_id becomes optional — personal users (business_id NULL)
   // create platform-wide direct chats/groups, and in-app chat notifications
   // mirror without a business row. All idempotent.
-  await step("chat-personal-support", async () => {
-    await query(`ALTER TABLE chat_conversations ALTER COLUMN business_id DROP NOT NULL`);
+  await step("chat-personal-support", async () => {    await query(`ALTER TABLE chat_conversations ALTER COLUMN business_id DROP NOT NULL`);
     await query(`ALTER TABLE user_blocks ALTER COLUMN business_id DROP NOT NULL`);
     await query(`ALTER TABLE notifications ALTER COLUMN business_id DROP NOT NULL`);
   });

@@ -641,13 +641,36 @@ export async function buyCryptoPaymentStatus(reference: string): Promise<any> {
 // ---------------------------------------------------------------------------
 // Webhook verification
 // ---------------------------------------------------------------------------
+
+/** Verify a Prestmit webhook signature (HMAC-SHA256 over the RAW request body,
+ *  keyed with the Webhook Verification Signing Key from the Prestmit console).
+ *
+ *  Per Prestmit's docs the digest is base64 — but hex and a "sha256=" prefix
+ *  are accepted too so an encoding mismatch on the provider side can never
+ *  silently kill the whole webhook lifecycle again (production: 16/16
+ *  deliveries rejected, zero processed, while the reconciliation sweep quietly
+ *  carried the money paths). Returns false when the secret is unset — the
+ *  route treats that as "Unverified, accept" rather than a hard rejection. */
 export function verifyPrestmitWebhook(rawBody: Buffer | string, signature: string | undefined): boolean {
   const secret = process.env.PRESTMIT_WEBHOOK_SIGNING_KEY || "";
-  if (!secret || !signature) return false;
-  const expected = crypto.createHmac("sha256", secret).update(rawBody).digest("base64");
-  try {
-    return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(signature));
-  } catch {
+  if (!secret) {
+    console.warn("[prestmit webhook] PRESTMIT_WEBHOOK_SIGNING_KEY not set — cannot verify (route accepts as Unverified)");
     return false;
   }
+  if (!signature) return false;
+  const sig = signature.trim().replace(/^sha256=/i, "");
+  const expectedB64 = crypto.createHmac("sha256", secret).update(rawBody).digest("base64");
+  const expectedHex = crypto.createHmac("sha256", secret).update(rawBody).digest("hex");
+  for (const expected of [expectedB64, expectedHex]) {
+    if (sig.length !== expected.length) continue; // length-guard BEFORE timingSafeEqual
+    try {
+      if (crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(sig))) return true;
+    } catch { /* not equal */ }
+  }
+  // Diagnostic (lengths only — never log key or signature values): a persisted
+  // base64 digest is 44 chars, hex is 64. A constant mismatch here means the
+  // configured secret is NOT the Webhook Verification Signing Key generated
+  // for this webhook URL in the Prestmit console.
+  console.error(`[prestmit webhook] signature mismatch — received ${sig.length} chars, expected ${expectedB64.length} (base64) / ${expectedHex.length} (hex); key length ${secret.length}. Confirm PRESTMIT_WEBHOOK_SIGNING_KEY equals the console's Webhook Verification Signing Key for this URL.`);
+  return false;
 }

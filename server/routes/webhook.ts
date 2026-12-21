@@ -64,7 +64,7 @@ async function refundCryptoSalePayout(transfer: any, reason: string): Promise<vo
 
     try {
         await createNotification({
-            businessId: "", userId: sale.user_id, type: "alert", title: "Crypto sale failed — refunded",
+            businessId: null, userId: sale.user_id, type: "alert", title: "Crypto sale failed — refunded",
             message: `Your ${sale.from_asset || "stablecoin"} sale could not be settled. The wallet has been refunded.`,
         });
     } catch { /* best-effort */ }

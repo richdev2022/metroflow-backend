@@ -33,13 +33,22 @@ export async function createNotification(options: CreateNotificationOptions) {
   const expiresAt = new Date();
   expiresAt.setHours(expiresAt.getHours() + expiresInHours);
 
+  // DELIVERY SAFETY. business_id carries a FK to businesses(id) — an EMPTY
+  // STRING is not a valid UUID and the insert throws 23503, which most callers
+  // swallow with `.catch(() => {})`. The gift-card webhook passed
+  // `String(order.business_id || "")`, so EVERY personal-user notification
+  // (gift card delivered / under review / refunded) silently died and the
+  // table stayed EMPTY in production. Normalize empty/blank ids to NULL here
+  // so no caller can ever break the pipeline again.
+  const safeBusinessId = businessId && String(businessId).trim() ? String(businessId).trim() : null;
+
   const result = await query(
-    `INSERT INTO notifications 
-     (business_id, user_id, type, title, message, action_url, action_type, metadata, is_actionable, expires_at) 
+    `INSERT INTO notifications
+     (business_id, user_id, type, title, message, action_url, action_type, metadata, is_actionable, expires_at)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
      RETURNING *`,
     [
-      businessId,
+      safeBusinessId,
       userId,
       type,
       title,

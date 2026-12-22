@@ -47,7 +47,7 @@ let sentryInitialized = !!process.env.SENTRY_DSN;
   import { prestmitWebhookHandler, bitnobWebhookHandler, stablecoinWebhookHandler } from "./routes/personal-webhooks";
   import stablecoinRouter from "./features/personal/stablecoin";
   import adminPersonalRouter from "./routes/admin_personal";
-  import adminPrestmitRouter from "./routes/admin_prestmit";
+  import adminGiftcardsAccountRouter from "./routes/admin_giftcards_account";
   import adminRevenueRouter from "./routes/admin_revenue";
   import adminEsimRouter from "./routes/admin_esim";
   import adminProvidersRouter from "./routes/admin_providers";
@@ -1115,7 +1115,13 @@ export async function createServer() {
   // pricing/monitoring, expected by the deployed admin UI) mounts FIRST; the
   // ops router (boosts, moderation, ledgers, boost pricing) coexists below
   // with distinct subpaths.
-  mainRouter.use("/admin/personal/prestmit", adminPrestmitRouter);
+  // Gift card PROVIDER ACCOUNT — provider-scoped (Prestmit today; other
+  // providers mount their own /giftcards/providers/<id> instance). Gift card
+  // pricing itself is provider-agnostic and lives on the routing desk below.
+  // Legacy alias /admin/personal/prestmit kept for one deploy cycle so the
+  // currently-deployed console keeps working until it ships the new paths.
+  mainRouter.use("/admin/personal/giftcards/providers/prestmit", adminGiftcardsAccountRouter);
+  mainRouter.use("/admin/personal/prestmit", adminGiftcardsAccountRouter);
   // Revenue analytics for the admin Dashboard — overall platform revenue
   // breakdown + per-product performance (fees/margins/commissions per
   // product, 30d daily series), all per-product fault-isolated.

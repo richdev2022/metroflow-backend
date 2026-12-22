@@ -6,11 +6,22 @@ import * as prestmit from "../services/prestmit";
 import { getPercent } from "../features/personal/flags";
 
 /**
- * ADMIN — Prestmit partner account management (mounted at /api/admin/personal/prestmit).
+ * ADMIN — Gift card PROVIDER ACCOUNT (mounted at
+ * /api/admin/personal/giftcards/providers/prestmit; legacy alias kept at
+ * /api/admin/personal/prestmit for one deploy cycle).
+ *
+ * Gift card configuration is provider-AGNOSTIC — pricing (our margin) lives
+ * on the gift card configuration surface (routes/admin_giftcard_routing.ts,
+ * GET/PUT /config) because the platform routes across MULTIPLE providers
+ * (sogo, prestmit). What IS provider-specific is the provider's own partner
+ * account: wallet, bank accounts, payouts, partner-level trades and webhook
+ * posture. This surface exposes ONE provider's account — Prestmit today;
+ * new providers get their own instance under
+ * /api/admin/personal/giftcards/providers/<id>.
  *
  * The Prestmit wallet is PLATFORM money: the partner balance, bank accounts
- * and payouts all live on the Prestmit console. This surface exposes them to
- * the admin panel with real API calls (no simulation):
+ * and payouts all live on the Prestmit console. Real API calls (no
+ * simulation):
  *
  *   GET  /wallet            balance + service availability + commissions
  *   GET  /banks/ng          Nigerian banks lookup
@@ -23,8 +34,10 @@ import { getPercent } from "../features/personal/flags";
  *   POST /withdrawals       create a withdrawal to a registered bank account
  *   GET  /trades/sell       partner-level sell history (reconciliation)
  *   GET  /trades/buy        partner-level buy history (reconciliation)
- *   GET  /config            giftcard pricing knobs (sell/buy fee percent, spread)
- *   PUT  /config            write pricing knobs
+ *   GET  /webhook-status    provider webhook posture (signing key, deliveries)
+ *   GET  /config            COMPAT alias — pricing moved to the gift card
+ *                              configuration surface (routing desk)
+ *   PUT  /config            COMPAT alias — same
  */
 
 const router = express.Router();
@@ -249,9 +262,14 @@ router.get("/webhook-status", async (_req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// Giftcard pricing configuration (markup / fees)
+// Gift card PRICING (our margin) — PLATFORM-level, provider-agnostic: the
+// same sell/buy fee percent applies whichever provider the routing desk picks.
+// Canonical home: the gift card configuration surface (routing desk,
+// GET/PUT /config). The handlers live here and are exported so both routers
+// register the SAME implementation; the /config endpoints below stay as a
+// compat alias for the legacy /admin/personal/prestmit mount.
 // ---------------------------------------------------------------------------
-router.get("/config", async (_req, res) => {
+export async function getGiftcardPricingHandler(_req: any, res: any) {
   try {
     const sellFee = await getPercent("giftcard_sell_fee_percent", 5);
     const buyFee = await getPercent("giftcard_buy_fee_percent", 5);
@@ -268,9 +286,9 @@ router.get("/config", async (_req, res) => {
   } catch (e: any) {
     res.status(500).json({ success: false, error: e?.message });
   }
-});
+}
 
-router.put("/config", async (req, res) => {
+export async function putGiftcardPricingHandler(req: any, res: any) {
   try {
     const { setPercent } = await import("../features/personal/flags");
     const body = req.body || {};
@@ -283,11 +301,14 @@ router.put("/config", async (req, res) => {
       await setPercent("giftcard_buy_fee_percent", Number(body.giftcard_buy_fee_percent), 5, 50);
       written.giftcard_buy_fee_percent = Number(body.giftcard_buy_fee_percent);
     }
-    await logAuditEvent({ action: "prestmit.config.updated", newValues: written }).catch(() => {});
+    await logAuditEvent({ action: "giftcards.pricing.updated", newValues: written }).catch(() => {});
     res.json({ success: true, data: written });
   } catch (e: any) {
     res.status(400).json({ success: false, error: e?.message });
   }
-});
+}
+
+router.get("/config", getGiftcardPricingHandler);
+router.put("/config", putGiftcardPricingHandler);
 
 export default router;

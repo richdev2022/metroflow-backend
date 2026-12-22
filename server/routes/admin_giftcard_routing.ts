@@ -31,7 +31,11 @@ import {
  *   POST  /api/admin/personal/giftcards/routing/probe    → run health probes now
  *   GET   /api/admin/personal/giftcards/products         → ?direction=buy|sell&search=&page=&perPage=
  *   PUT   /api/admin/personal/giftcards/products/route   → { direction, product_key, provider|null }
+ *   GET   /api/admin/personal/giftcards/config           → gift card pricing (our margin)
+ *   PUT   /api/admin/personal/giftcards/config           → write pricing knobs
  */
+
+import { getGiftcardPricingHandler, putGiftcardPricingHandler } from "./admin_giftcards_account";
 
 const router = express.Router();
 
@@ -39,6 +43,12 @@ router.use(authenticateAdmin);
 router.use(requirePermission("manage_settings"));
 
 const DIRECTIONS: GiftcardDirection[] = ["buy", "sell"];
+
+// Gift card pricing (our margin) — PLATFORM-level, provider-agnostic: these
+// percent knobs apply to whichever provider the routing table picks. Same
+// handler implementations as the provider-account router's compat /config.
+router.get("/config", getGiftcardPricingHandler);
+router.put("/config", putGiftcardPricingHandler);
 
 router.get("/routing", async (_req, res) => {
   try {

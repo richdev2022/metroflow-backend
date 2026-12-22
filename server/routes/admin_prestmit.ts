@@ -192,6 +192,63 @@ router.get("/trades/buy", async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// WEBHOOK CONFIG STATUS — answers "is the webhook properly configured?" in one
+// glance: signing-key presence (never its value), the URL to paste into the
+// Prestmit console, and how recent deliveries actually verified. Degraded-safe
+// (a DB blip never 500s the whole check).
+// ---------------------------------------------------------------------------
+router.get("/webhook-status", async (_req, res) => {
+  const signingKeyConfigured = Boolean(process.env.PRESTMIT_WEBHOOK_SIGNING_KEY);
+  const base = process.env.API_BASE_URL || process.env.APP_BASE_URL || process.env.CLIENT_URL || null;
+  const webhookUrl = base ? `${String(base).replace(/\/+$/, "")}/api/webhook/prestmit` : null;
+  let deliveries: any = null;
+  let degraded = false;
+  try {
+    const agg = await query(
+      `SELECT status, signature_valid, COUNT(*)::int AS n FROM webhook_events
+       WHERE provider = 'prestmit' AND created_at > NOW() - INTERVAL '7 days'
+       GROUP BY status, signature_valid`,
+    );
+    const distribution = agg.rows.map((r: any) => ({
+      status: r.status,
+      signature_valid: r.signature_valid,
+      count: r.n,
+    }));
+    const recent = await query(
+      `SELECT event_type, status, signature_valid, error, created_at
+       FROM webhook_events WHERE provider = 'prestmit'
+       ORDER BY created_at DESC LIMIT 5`,
+    );
+    deliveries = {
+      last_7_days: distribution,
+      recent: recent.rows.map((r: any) => ({
+        event: r.event_type,
+        status: r.status,
+        signature: r.signature_valid === null ? "unverified" : (r.signature_valid ? "valid" : "invalid"),
+        error: r.error || null,
+        at: r.created_at,
+      })),
+      // The owner-facing verdict: when a signing key is set, deliveries must
+      // verify. signature_valid = null rows mean the key was NOT set at the
+      // time those events arrived (env drift) — the fail-open accepts them.
+      enforced: signingKeyConfigured,
+    };
+  } catch { degraded = true; }
+  res.json({
+    success: true,
+    data: {
+      signing_key_configured: signingKeyConfigured,
+      // Header the Prestmit platform sends; our verifier compares it against
+      // base64(HMAC-SHA256(raw body, signing key)) — the docs' PHP sample.
+      signature_header: "x-prestmit-signature",
+      webhook_url: webhookUrl,
+      deliveries,
+      degraded,
+    },
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Giftcard pricing configuration (markup / fees)
 // ---------------------------------------------------------------------------
 router.get("/config", async (_req, res) => {

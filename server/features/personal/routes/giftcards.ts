@@ -430,8 +430,13 @@ function normalizeSogoSellEntry(entry: any): any {
   };
 }
 
-/** Prestmit sellable rows → the SAME unified shape (aliases included). */
-function normalizePrestmitSellEntry(s: any, categoryName?: string | null): any {
+/** Prestmit sellable rows → the SAME unified shape (aliases included).
+ *  [categoryImage] — Prestmit puts the brand artwork on giftCardCategories[],
+ *  NOT on sellableGiftcards[] (the docs' sample even shows category images
+ *  while every sellable row carries only { id, name }) — the old normalizer
+ *  dropped that map's image column, so every sell card rendered with a null
+ *  image while the BUY catalog showed artwork. */
+function normalizePrestmitSellEntry(s: any, categoryName?: string | null, categoryImage?: string | null): any {
   // Prestmit market code ("USA"/"UK"/"EURO"/"CANADA"/"OTHERS") — derived from
   // the row's country field or its NAME when the API nulls the field. This is
   // the value the sell country picker filters on, and the routing hint.
@@ -447,7 +452,7 @@ function normalizePrestmitSellEntry(s: any, categoryName?: string | null): any {
     provider: "prestmit",
     name: String(s.name || `Gift card ${s.id}`),
     category_name: categoryName || s.category?.name || "Gift card",
-    image: s.image || s.logo || s.logo_url || s.image_url || s.cardImage || s.picture || null,
+    image: s.image || s.logo || s.logo_url || s.image_url || s.cardImage || s.picture || categoryImage || null,
     country_code: code,
     country_label: countryInfo?.label || null,
     currency,
@@ -498,10 +503,20 @@ router.get("/sell/catalog", authenticateToken, checkSubscriptionStatus, async (_
           const started = Date.now();
           const data = await prestmit.sellRateCalculatorData();
           const subs = data?.sellableGiftcards || [];
-          const cats = new Map<number, string>((data?.giftCardCategories || []).map((c: any) => [c.id, c.name]));
+          // Category artwork: Prestmit exposes brand images ONLY on
+          // giftCardCategories[] — sellableGiftcards[] rows carry no image of
+          // their own. Keep BOTH name and image (dropping the image is what
+          // blanked every sell card's artwork).
+          const cats = new Map<number, { name: string; image: string | null }>(
+            (data?.giftCardCategories || []).map((c: any) => [Number(c.id), { name: String(c.name ?? ""), image: c.image || null }]),
+          );
           const giftcards = subs
             .filter((s: any) => s?.id != null)
-            .map((s: any) => normalizePrestmitSellEntry(s, cats.get(Number(s.category_id ?? s.categoryId ?? -1))));
+            .map((s: any) => {
+              const catId = Number(s.category_id ?? s.categoryId ?? s.category?.id ?? -1);
+              const cat = cats.get(catId);
+              return normalizePrestmitSellEntry(s, cat?.name, cat?.image);
+            });
           await noteLookup("prestmit", "sell", true, undefined, Date.now() - started);
           return {
             provider,

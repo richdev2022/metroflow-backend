@@ -74,141 +74,119 @@ async function windowStats(sql: string, params: any[] = []): Promise<any> {
     return res.rows[0] || {};
 }
 
-router.get("/overview", async (_req, res) => {
+/**
+ * Gift card volume/count stats over the REAL trade tables the flows write:
+ * giftcard_sell_trades (sell leg) + giftcard_buy_orders (buy leg). The old
+ * query read the legacy `gift_card_trades` table, which the current Sogo/
+ * Prestmit rails never touch — on deployments where that ensure-step was
+ * skipped it doesn't even exist, and either way the numbers were empty.
+ * Sell trades carry no fee column (their economics are in `rate`), so the
+ * sell leg contributes 0 to the fee sum, mirroring settlement reality.
+ */
+const giftCardStatsSql = (days: number) => `
+    SELECT COUNT(*)::int AS count,
+           COALESCE(SUM(amount),0) AS volume, COALESCE(SUM(fee),0) AS fees,
+           COUNT(*) FILTER (WHERE status IN ('settled','completed','credited'))::int AS success,
+           COUNT(*) FILTER (WHERE status IN ('failed','rejected','refunded'))::int AS failed,
+           COUNT(*) FILTER (WHERE status NOT IN ('settled','completed','credited','failed','rejected','refunded'))::int AS pending
+    FROM (
+        SELECT payout_amount AS amount, 0::numeric AS fee, status, created_at
+          FROM giftcard_sell_trades WHERE created_at > NOW() - INTERVAL '${days} days'
+        UNION ALL
+        SELECT total_charged AS amount, fee, status, created_at
+          FROM giftcard_buy_orders WHERE created_at > NOW() - INTERVAL '${days} days'
+    ) g`;
+
+// Exported for tests (no supertest in devDeps — specs call the handler with
+// a stubbed res like the sogo-webhook-signature spec does).
+export async function personalOverviewHandler(_req: any, res: any) {
     try {
-        const [
-            bills7, bills30,
-            giftcards7, giftcards30,
-            esim7, esim30,
-            vcTx7, vcTx30, vcCards,
-            crypto7, crypto30,
-            savings7, savings30, savingsTotals,
-            swap7, swap30,
-            socialCounts, liveCounts,
-            userCounts,
-        ] = await Promise.all([
-            windowStats(`SELECT COUNT(*)::int AS count, COALESCE(SUM(total),0) AS volume, COALESCE(SUM(fee),0) AS fees,
+        // FAULT-ISOLATED STATS. The overview used to run every stat in ONE
+        // Promise.all, so a single degraded/missing service table 500'd the
+        // whole endpoint — which blanked BOTH the Personal Overview tab and
+        // the Personal Products tab in the console (they share this route).
+        // Each slot now settles independently: a failed slot zero-slots its
+        // stats and is reported in `degraded` instead of killing the page.
+        const statSlots: Array<[string, string]> = [
+            ["bills7", `SELECT COUNT(*)::int AS count, COALESCE(SUM(total),0) AS volume, COALESCE(SUM(fee),0) AS fees,
                     COUNT(*) FILTER (WHERE status='success')::int AS success, COUNT(*) FILTER (WHERE status='failed')::int AS failed,
                     COUNT(*) FILTER (WHERE status='pending')::int AS pending
-                FROM bill_payments WHERE created_at > NOW() - INTERVAL '7 days'`),
-            windowStats(`SELECT COUNT(*)::int AS count, COALESCE(SUM(total),0) AS volume, COALESCE(SUM(fee),0) AS fees,
+                FROM bill_payments WHERE created_at > NOW() - INTERVAL '7 days'`],
+            ["bills30", `SELECT COUNT(*)::int AS count, COALESCE(SUM(total),0) AS volume, COALESCE(SUM(fee),0) AS fees,
                     COUNT(*) FILTER (WHERE status='success')::int AS success, COUNT(*) FILTER (WHERE status='failed')::int AS failed
-                FROM bill_payments WHERE created_at > NOW() - INTERVAL '30 days'`),
-            windowStats(`SELECT COUNT(*)::int AS count, COALESCE(SUM(CASE WHEN direction='buy' THEN total_charged ELSE payout_amount END),0) AS volume,
-                    COALESCE(SUM(fee),0) AS fees,
-                    COUNT(*) FILTER (WHERE status='successful')::int AS success, COUNT(*) FILTER (WHERE status IN ('failed','rejected'))::int AS failed,
-                    COUNT(*) FILTER (WHERE status IN ('pending','processing'))::int AS pending
-                FROM gift_card_trades WHERE created_at > NOW() - INTERVAL '7 days'`),
-            windowStats(`SELECT COUNT(*)::int AS count, COALESCE(SUM(CASE WHEN direction='buy' THEN total_charged ELSE payout_amount END),0) AS volume,
-                    COALESCE(SUM(fee),0) AS fees,
-                    COUNT(*) FILTER (WHERE status='successful')::int AS success, COUNT(*) FILTER (WHERE status IN ('failed','rejected'))::int AS failed
-                FROM gift_card_trades WHERE created_at > NOW() - INTERVAL '30 days'`),
-            windowStats(`SELECT COUNT(*)::int AS count, COALESCE(SUM(total),0) AS volume, COALESCE(SUM(fee),0) AS fees,
+                FROM bill_payments WHERE created_at > NOW() - INTERVAL '30 days'`],
+            ["giftcards7", giftCardStatsSql(7)],
+            ["giftcards30", giftCardStatsSql(30)],
+            ["esim7", `SELECT COUNT(*)::int AS count, COALESCE(SUM(total),0) AS volume, COALESCE(SUM(fee),0) AS fees,
                     COUNT(*) FILTER (WHERE status='success')::int AS success, COUNT(*) FILTER (WHERE status='failed')::int AS failed,
                     COUNT(*) FILTER (WHERE status='pending')::int AS pending
-                FROM esim_orders WHERE created_at > NOW() - INTERVAL '7 days'`),
-            windowStats(`SELECT COUNT(*)::int AS count, COALESCE(SUM(total),0) AS volume, COALESCE(SUM(fee),0) AS fees,
+                FROM esim_orders WHERE created_at > NOW() - INTERVAL '7 days'`],
+            ["esim30", `SELECT COUNT(*)::int AS count, COALESCE(SUM(total),0) AS volume, COALESCE(SUM(fee),0) AS fees,
                     COUNT(*) FILTER (WHERE status='success')::int AS success, COUNT(*) FILTER (WHERE status='failed')::int AS failed
-                FROM esim_orders WHERE created_at > NOW() - INTERVAL '30 days'`),
-            windowStats(`SELECT COUNT(*)::int AS count, COALESCE(SUM(amount),0) AS volume, COALESCE(SUM(fee),0) AS fees,
+                FROM esim_orders WHERE created_at > NOW() - INTERVAL '30 days'`],
+            ["vcTx7", `SELECT COUNT(*)::int AS count, COALESCE(SUM(amount),0) AS volume, COALESCE(SUM(fee),0) AS fees,
                     COUNT(*) FILTER (WHERE status='completed')::int AS success, COUNT(*) FILTER (WHERE status='failed')::int AS failed,
                     COUNT(*) FILTER (WHERE status='pending')::int AS pending
-                FROM virtual_card_transactions WHERE created_at > NOW() - INTERVAL '7 days'`),
-            windowStats(`SELECT COUNT(*)::int AS count, COALESCE(SUM(amount),0) AS volume, COALESCE(SUM(fee),0) AS fees,
+                FROM virtual_card_transactions WHERE created_at > NOW() - INTERVAL '7 days'`],
+            ["vcTx30", `SELECT COUNT(*)::int AS count, COALESCE(SUM(amount),0) AS volume, COALESCE(SUM(fee),0) AS fees,
                     COUNT(*) FILTER (WHERE status='completed')::int AS success, COUNT(*) FILTER (WHERE status='failed')::int AS failed
-                FROM virtual_card_transactions WHERE created_at > NOW() - INTERVAL '30 days'`),
-            windowStats(`SELECT COUNT(*)::int AS total_cards, COUNT(*) FILTER (WHERE status IN ('active','pending','frozen'))::int AS active_cards,
+                FROM virtual_card_transactions WHERE created_at > NOW() - INTERVAL '30 days'`],
+            ["vcCards", `SELECT COUNT(*)::int AS total_cards, COUNT(*) FILTER (WHERE status IN ('active','pending','frozen'))::int AS active_cards,
                     COALESCE(SUM(balance) FILTER (WHERE status IN ('active','pending','frozen')),0) AS card_balance
-                FROM virtual_cards`),
-            windowStats(`SELECT COUNT(*)::int AS count, COALESCE(SUM(settlement_amount),0) AS volume, COALESCE(SUM(fee),0) AS fees,
+                FROM virtual_cards`],
+            ["crypto7", `SELECT COUNT(*)::int AS count, COALESCE(SUM(settlement_amount),0) AS volume, COALESCE(SUM(fee),0) AS fees,
                     COUNT(*) FILTER (WHERE status='completed')::int AS success, COUNT(*) FILTER (WHERE status='failed')::int AS failed,
                     COUNT(*) FILTER (WHERE status IN ('pending','processing'))::int AS pending
-                FROM crypto_sales WHERE created_at > NOW() - INTERVAL '7 days'`),
-            windowStats(`SELECT COUNT(*)::int AS count, COALESCE(SUM(settlement_amount),0) AS volume, COALESCE(SUM(fee),0) AS fees,
+                FROM crypto_sales WHERE created_at > NOW() - INTERVAL '7 days'`],
+            ["crypto30", `SELECT COUNT(*)::int AS count, COALESCE(SUM(settlement_amount),0) AS volume, COALESCE(SUM(fee),0) AS fees,
                     COUNT(*) FILTER (WHERE status='completed')::int AS success, COUNT(*) FILTER (WHERE status='failed')::int AS failed
-                FROM crypto_sales WHERE created_at > NOW() - INTERVAL '30 days'`),
-            windowStats(`SELECT COUNT(*)::int AS count, COALESCE(SUM(CASE WHEN type IN ('deposit','auto_save') THEN amount ELSE 0 END),0) AS volume,
+                FROM crypto_sales WHERE created_at > NOW() - INTERVAL '30 days'`],
+            ["savings7", `SELECT COUNT(*)::int AS count, COALESCE(SUM(CASE WHEN type IN ('deposit','auto_save') THEN amount ELSE 0 END),0) AS volume,
                     COALESCE(SUM(fee),0) AS fees,
                     COUNT(*) FILTER (WHERE status='success')::int AS success, COUNT(*) FILTER (WHERE status='failed')::int AS failed
-                FROM savings_transactions WHERE created_at > NOW() - INTERVAL '7 days'`),
-            windowStats(`SELECT COUNT(*)::int AS count, COALESCE(SUM(CASE WHEN type IN ('deposit','auto_save') THEN amount ELSE 0 END),0) AS volume,
+                FROM savings_transactions WHERE created_at > NOW() - INTERVAL '7 days'`],
+            ["savings30", `SELECT COUNT(*)::int AS count, COALESCE(SUM(CASE WHEN type IN ('deposit','auto_save') THEN amount ELSE 0 END),0) AS volume,
                     COALESCE(SUM(fee),0) AS fees,
                     COUNT(*) FILTER (WHERE status='success')::int AS success, COUNT(*) FILTER (WHERE status='failed')::int AS failed
-                FROM savings_transactions WHERE created_at > NOW() - INTERVAL '30 days'`),
-            windowStats(`SELECT COUNT(*)::int AS total_vaults, COUNT(*) FILTER (WHERE status='active')::int AS active_vaults,
+                FROM savings_transactions WHERE created_at > NOW() - INTERVAL '30 days'`],
+            ["savingsTotals", `SELECT COUNT(*)::int AS total_vaults, COUNT(*) FILTER (WHERE status='active')::int AS active_vaults,
                     COALESCE(SUM(balance) FILTER (WHERE status='active'),0) AS vault_balance,
                     COUNT(*) FILTER (WHERE auto_save_enabled AND status='active')::int AS autosave_vaults
-                FROM savings_vaults`),
-            windowStats(`SELECT COUNT(*)::int AS count, COALESCE(SUM(amount),0) AS volume, COALESCE(SUM(fee),0) AS fees
-                FROM transactions WHERE transaction_type='swap' AND status='success' AND created_at > NOW() - INTERVAL '7 days'`),
-            windowStats(`SELECT COUNT(*)::int AS count, COALESCE(SUM(amount),0) AS volume, COALESCE(SUM(fee),0) AS fees
-                FROM transactions WHERE transaction_type='swap' AND status='success' AND created_at > NOW() - INTERVAL '30 days'`),
-            windowStats(`SELECT (SELECT COUNT(*)::int FROM feed_posts) AS posts, (SELECT COUNT(*)::int FROM feed_posts WHERE created_at > NOW() - INTERVAL '7 days') AS posts_7d,
+                FROM savings_vaults`],
+            ["swap7", `SELECT COUNT(*)::int AS count, COALESCE(SUM(amount),0) AS volume, COALESCE(SUM(fee),0) AS fees
+                FROM transactions WHERE transaction_type='swap' AND status='success' AND created_at > NOW() - INTERVAL '7 days'`],
+            ["swap30", `SELECT COUNT(*)::int AS count, COALESCE(SUM(amount),0) AS volume, COALESCE(SUM(fee),0) AS fees
+                FROM transactions WHERE transaction_type='swap' AND status='success' AND created_at > NOW() - INTERVAL '30 days'`],
+            ["socialCounts", `SELECT (SELECT COUNT(*)::int FROM feed_posts) AS posts, (SELECT COUNT(*)::int FROM feed_posts WHERE created_at > NOW() - INTERVAL '7 days') AS posts_7d,
                 (SELECT COUNT(*)::int FROM polls) AS polls, (SELECT COUNT(*)::int FROM poll_votes) AS votes,
-                (SELECT COUNT(*)::int FROM feed_likes) AS likes, (SELECT COUNT(*)::int FROM feed_comments) AS comments`),
-            windowStats(`SELECT (SELECT COUNT(*)::int FROM live_sessions) AS sessions,
+                (SELECT COUNT(*)::int FROM feed_likes) AS likes, (SELECT COUNT(*)::int FROM feed_comments) AS comments`],
+            ["liveCounts", `SELECT (SELECT COUNT(*)::int FROM live_sessions) AS sessions,
                 (SELECT COUNT(*)::int FROM live_sessions WHERE created_at > NOW() - INTERVAL '7 days') AS sessions_7d,
                 (SELECT COUNT(*)::int FROM live_sessions WHERE status='live') AS live_now,
-                (SELECT COALESCE(SUM(view_count),0)::int FROM live_sessions) AS total_views`),
-            windowStats(`SELECT (SELECT COUNT(*)::int FROM users WHERE account_type='personal') AS personal_users,
+                (SELECT COALESCE(SUM(view_count),0)::int FROM live_sessions) AS total_views`],
+            ["userCounts", `SELECT (SELECT COUNT(*)::int FROM users WHERE account_type='personal') AS personal_users,
                 (SELECT COUNT(*)::int FROM users) AS total_users,
-                (SELECT COUNT(*)::int FROM users WHERE account_type IS NULL) AS unclassified_users`),
-        ]);
-
-        const num = (v: any) => (v == null ? 0 : Number(v));
-        const shape = (s: any, extra: any = {}) => ({
-            count: num(s.count),
-            volume: num(s.volume),
-            fees: num(s.fees),
-            success: num(s.success),
-            failed: num(s.failed),
-            pending: num(s.pending),
-            ...extra,
-        });
-
-        const services: Record<string, any> = {
-            bills: { "7d": shape(bills7), "30d": shape(bills30) },
-            giftcards: { "7d": shape(giftcards7), "30d": shape(giftcards30) },
-            esim: { "7d": shape(esim7), "30d": shape(esim30) },
-            virtualcards: {
-                "7d": shape(vcTx7, { total_cards: num(vcCards.total_cards), active_cards: num(vcCards.active_cards), card_balance: num(vcCards.card_balance) }),
-                "30d": shape(vcTx30),
-            },
-            crypto: { "7d": shape(crypto7), "30d": shape(crypto30) },
-            savings: {
-                "7d": shape(savings7),
-                "30d": shape(savings30),
-                total_vaults: num(savingsTotals.total_vaults),
-                active_vaults: num(savingsTotals.active_vaults),
-                vault_balance: num(savingsTotals.vault_balance),
-                autosave_vaults: num(savingsTotals.autosave_vaults),
-            },
-            swap: { "7d": shape(swap7), "30d": shape(swap30) },
-            social: {
-                posts: num(socialCounts.posts),
-                posts_7d: num(socialCounts.posts_7d),
-                polls: num(socialCounts.polls),
-                votes: num(socialCounts.votes),
-                likes: num(socialCounts.likes),
-                comments: num(socialCounts.comments),
-            },
-            live: {
-                sessions: num(liveCounts.sessions),
-                sessions_7d: num(liveCounts.sessions_7d),
-                live_now: num(liveCounts.live_now),
-                total_views: num(liveCounts.total_views),
-            },
-        };
-
-        // ---- Recent activity: latest few per service, merged + sorted ----
-        const recentRes = await query(`
+                (SELECT COUNT(*)::int FROM users WHERE account_type IS NULL) AS unclassified_users`],
+        ];
+        const [statResults, recentSettled, auxSettled] = await Promise.all([
+            Promise.allSettled(statSlots.map(([, sql]) => windowStats(sql))),
+            // Recent activity: latest few per service, merged + sorted. Also
+            // fault-isolated — a broken service table must not blank the page.
+            query(`
             (SELECT 'bills' AS service, reference, status, total AS amount, 'NGN' AS currency,
                     COALESCE(provider_name, category) AS detail, user_id, created_at, fulfilment_mode
              FROM bill_payments ORDER BY created_at DESC LIMIT ${RECENT_LIMIT_PER_SERVICE})
             UNION ALL
-            (SELECT 'giftcards' AS service, reference, status, COALESCE(total_charged, payout_amount) AS amount, 'NGN' AS currency,
-                    COALESCE(giftcard_name, 'Gift card') AS detail, user_id, created_at, direction AS fulfilment_mode
-             FROM gift_card_trades ORDER BY created_at DESC LIMIT ${RECENT_LIMIT_PER_SERVICE})
+            (SELECT 'giftcards' AS service, reference, status, amount, 'NGN' AS currency,
+                    giftcard_name AS detail, user_id, created_at, leg AS fulfilment_mode
+             FROM (
+                   (SELECT reference, status, payout_amount AS amount, giftcard_name, user_id, created_at, 'sell' AS leg
+                    FROM giftcard_sell_trades ORDER BY created_at DESC LIMIT ${RECENT_LIMIT_PER_SERVICE})
+                   UNION ALL
+                   (SELECT reference, status, total_charged AS amount, giftcard_name, user_id, created_at, 'buy' AS leg
+                    FROM giftcard_buy_orders ORDER BY created_at DESC LIMIT ${RECENT_LIMIT_PER_SERVICE})
+                 ) g
+             ORDER BY created_at DESC LIMIT ${RECENT_LIMIT_PER_SERVICE * 2})
             UNION ALL
             (SELECT 'esim' AS service, reference, status, total AS amount, 'NGN' AS currency,
                     COALESCE(package_name, country_name) AS detail, user_id, created_at, fulfilment_mode
@@ -226,16 +204,91 @@ router.get("/overview", async (_req, res) => {
              FROM transactions WHERE transaction_type='swap' ORDER BY created_at DESC LIMIT ${RECENT_LIMIT_PER_SERVICE})
             ORDER BY created_at DESC
             LIMIT 20
-        `);
+        `.trim()).then((r: any) => ({ status: "fulfilled" as const, value: r })).catch((reason: any) => ({ status: "rejected" as const, reason })),
+            Promise.allSettled([
+                getPersonalServiceFlags(),
+                getProviderModes(),
+                getSetting("business_app_enabled", "true"),
+                getSetting("personal_app_enabled", "false"),
+            ]),
+        ]);
+
+        const degraded: string[] = [];
+        const stats: Record<string, any> = {};
+        const slotNames = statSlots.map(([name]) => name);
+        statResults.forEach((r: PromiseSettledResult<any>, i: number) => {
+            const name = slotNames[i];
+            if (r.status === "fulfilled") { stats[name] = r.value; return; }
+            stats[name] = {};
+            degraded.push(name);
+            console.error(`[admin/personal] overview stat "${name}" failed:`, (r as any).reason?.message);
+        });
+        if (recentSettled.status === "rejected") {
+            degraded.push("recent_activity");
+            console.error("[admin/personal] overview recent-activity failed:", (recentSettled as any).reason?.message);
+        }
+        const [flagsSettled, modesSettled, businessSettled, personalSettled] = auxSettled;
+        if (auxSettled.some((s: PromiseSettledResult<any>) => s.status === "rejected")) degraded.push("service_flags");
+        const aux = (s: PromiseSettledResult<any>, fallback: any) => (s.status === "fulfilled" ? s.value : fallback);
+        const flags = aux(flagsSettled, {} as Record<string, boolean>);
+        const modes = aux(modesSettled, {} as Record<string, string>);
+        const businessFlag = aux(businessSettled, "true");
+        const personalFlag = aux(personalSettled, "false");
+
+        const recentRows = recentSettled.status === "fulfilled" ? recentSettled.value.rows : [];
+        const num = (v: any) => (v == null ? 0 : Number(v));
+        const shape = (s: any, extra: any = {}) => ({
+            count: num(s.count),
+            volume: num(s.volume),
+            fees: num(s.fees),
+            success: num(s.success),
+            failed: num(s.failed),
+            pending: num(s.pending),
+            ...extra,
+        });
+
+        const services: Record<string, any> = {
+            bills: { "7d": shape(stats.bills7), "30d": shape(stats.bills30) },
+            giftcards: { "7d": shape(stats.giftcards7), "30d": shape(stats.giftcards30) },
+            esim: { "7d": shape(stats.esim7), "30d": shape(stats.esim30) },
+            virtualcards: {
+                "7d": shape(stats.vcTx7, { total_cards: num(stats.vcCards.total_cards), active_cards: num(stats.vcCards.active_cards), card_balance: num(stats.vcCards.card_balance) }),
+                "30d": shape(stats.vcTx30),
+            },
+            crypto: { "7d": shape(stats.crypto7), "30d": shape(stats.crypto30) },
+            savings: {
+                "7d": shape(stats.savings7),
+                "30d": shape(stats.savings30),
+                total_vaults: num(stats.savingsTotals.total_vaults),
+                active_vaults: num(stats.savingsTotals.active_vaults),
+                vault_balance: num(stats.savingsTotals.vault_balance),
+                autosave_vaults: num(stats.savingsTotals.autosave_vaults),
+            },
+            swap: { "7d": shape(stats.swap7), "30d": shape(stats.swap30) },
+            social: {
+                posts: num(stats.socialCounts.posts),
+                posts_7d: num(stats.socialCounts.posts_7d),
+                polls: num(stats.socialCounts.polls),
+                votes: num(stats.socialCounts.votes),
+                likes: num(stats.socialCounts.likes),
+                comments: num(stats.socialCounts.comments),
+            },
+            live: {
+                sessions: num(stats.liveCounts.sessions),
+                sessions_7d: num(stats.liveCounts.sessions_7d),
+                live_now: num(stats.liveCounts.live_now),
+                total_views: num(stats.liveCounts.total_views),
+            },
+        };
 
         // Enrich with user emails (best effort)
-        const userIds = [...new Set(recentRes.rows.map((r: any) => r.user_id).filter(Boolean))];
+        const userIds = [...new Set(recentRows.map((r: any) => r.user_id).filter(Boolean))];
         const userMap = new Map<string, any>();
         if (userIds.length) {
             const users = await query(`SELECT id, email, name FROM users WHERE id = ANY($1::uuid[])`, [userIds]);
             for (const u of users.rows) userMap.set(u.id, u);
         }
-        const recent = recentRes.rows.map((r: any) => {
+        const recent = recentRows.map((r: any) => {
             const u = userMap.get(r.user_id);
             return {
                 ...r,
@@ -245,22 +298,18 @@ router.get("/overview", async (_req, res) => {
             };
         });
 
-        const [flags, modes, businessFlag, personalFlag] = await Promise.all([
-            getPersonalServiceFlags(),
-            getProviderModes(),
-            getSetting("business_app_enabled", "true"),
-            getSetting("personal_app_enabled", "false"),
-        ]);
-
         res.json({
             success: true,
             data: {
                 services,
                 recent,
+                // Named stat slots whose own queries failed — the rest of the
+                // numbers are still trustworthy. Empty on a healthy DB.
+                degraded,
                 users: {
-                    personal_users: Number(userCounts.personal_users) || 0,
-                    total_users: Number(userCounts.total_users) || 0,
-                    unclassified_users: Number(userCounts.unclassified_users) || 0,
+                    personal_users: Number(stats.userCounts.personal_users) || 0,
+                    total_users: Number(stats.userCounts.total_users) || 0,
+                    unclassified_users: Number(stats.userCounts.unclassified_users) || 0,
                 },
                 app_flags: {
                     business_app_enabled: String(businessFlag || "true").toLowerCase() !== "false",
@@ -289,7 +338,8 @@ router.get("/overview", async (_req, res) => {
         console.error("[admin/personal] overview failed:", error?.message);
         res.status(500).json({ success: false, error: error.message || "Failed to load personal products overview" });
     }
-});
+}
+router.get("/overview", personalOverviewHandler);
 
 // ---------------------------------------------------------------------------
 // GET /config — services + pricing snapshot
@@ -302,17 +352,25 @@ router.get("/config", async (_req, res) => {
             getAllPercentSettings(),
         ]);
 
-        const feeRes = await query(
-            `SELECT fee_type, name, config_type, config, currency FROM fee_configurations WHERE fee_type = ANY($1)`,
-            [["bill", "esim", "swap", "savings_break"]],
-        );
-        const feeRows = feeRes.rows.map((r: any) => ({
-            fee_type: r.fee_type,
-            name: r.name,
-            config_type: r.config_type,
-            config: typeof r.config === "string" ? JSON.parse(r.config) : r.config,
-            currency: r.currency,
-        }));
+        // fee_configurations is the only raw table read here — a degraded DB
+        // or a skipped migration step must not 500 the whole /config (the
+        // Personal Products tab gates on it). Empty fees list on failure.
+        let feeRows: any[] = [];
+        try {
+            const feeRes = await query(
+                `SELECT fee_type, name, config_type, config, currency FROM fee_configurations WHERE fee_type = ANY($1)`,
+                [["bill", "esim", "swap", "savings_break"]],
+            );
+            feeRows = feeRes.rows.map((r: any) => ({
+                fee_type: r.fee_type,
+                name: r.name,
+                config_type: r.config_type,
+                config: typeof r.config === "string" ? JSON.parse(r.config) : r.config,
+                currency: r.currency,
+            }));
+        } catch (feeErr: any) {
+            console.error("[admin/personal] config fee rows unavailable:", feeErr?.message);
+        }
 
         res.json({
             success: true,

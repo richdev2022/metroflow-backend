@@ -48,6 +48,7 @@ let sentryInitialized = !!process.env.SENTRY_DSN;
   import stablecoinRouter from "./features/personal/stablecoin";
   import adminPersonalRouter from "./routes/admin_personal";
   import adminPrestmitRouter from "./routes/admin_prestmit";
+  import adminRevenueRouter from "./routes/admin_revenue";
   import adminEsimRouter from "./routes/admin_esim";
   import adminProvidersRouter from "./routes/admin_providers";
   import adminGiftcardRoutingRouter from "./routes/admin_giftcard_routing";
@@ -1115,6 +1116,10 @@ export async function createServer() {
   // ops router (boosts, moderation, ledgers, boost pricing) coexists below
   // with distinct subpaths.
   mainRouter.use("/admin/personal/prestmit", adminPrestmitRouter);
+  // Revenue analytics for the admin Dashboard — overall platform revenue
+  // breakdown + per-product performance (fees/margins/commissions per
+  // product, 30d daily series), all per-product fault-isolated.
+  mainRouter.use("/admin/revenue", adminRevenueRouter);
   // eSIM Go travel eSIM admin console (orders, provider balance, refunds).
   mainRouter.use("/admin/esim", adminEsimRouter);
   // Gift card provider routing desk — per-direction (buy/sell) auto/manual

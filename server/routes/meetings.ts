@@ -86,8 +86,41 @@ function buildMeetingLink(meetingCode: string): string {
 }
 
 // Helper to attach meetingLink + normalized flags to a meeting object
+/// TRUTHFUL MEETING STATUS (calendar join contract): rows are only updated to
+/// 'ongoing' on first join and 'completed' when the room ends — so a scheduled
+/// meeting whose end_time has passed still reads 'scheduled' forever, and the
+/// Calendar keeps showing a Join button that the join endpoint then rejects
+/// with 410 "no longer active" (the "no entrance from the calendar" report).
+/// Derived status is READ-ONLY per response and mirrors the join endpoint's
+/// own gates: cancelled/completed stay as stored; past end_time → 'completed';
+/// instant rooms (or a scheduled room inside its window) → 'ongoing'; else
+/// 'scheduled'. Reads both camelCase and snake_case row shapes.
+export function deriveLiveMeetingStatus(meeting: any, now: Date = new Date()): string {
+  if (!meeting) return meeting?.status ?? 'scheduled';
+  const stored: string = meeting.status ?? 'scheduled';
+  if (stored === 'cancelled' || stored === 'completed') return stored;
+
+  const startTime = meeting.startTime ?? meeting.start_time;
+  const endTime = meeting.endTime ?? meeting.end_time;
+  const endMs = endTime ? new Date(endTime).getTime() : null;
+  if (endMs != null && !Number.isNaN(endMs) && now.getTime() > endMs) {
+    return 'completed';
+  }
+  const isInstant = meeting.isInstant ?? meeting.is_instant;
+  const startMs = startTime ? new Date(startTime).getTime() : null;
+  if (isInstant || (startMs != null && !Number.isNaN(startMs) && now.getTime() >= startMs)) {
+    return 'ongoing';
+  }
+  return 'scheduled';
+}
+
 function enrichMeeting(meeting: any): any {
   if (!meeting) return meeting;
+  // Store the raw status, then overwrite with the derived one so clients
+  // (Calendar, Meetings list) act on a status that matches what the join
+  // endpoint will actually allow.
+  meeting.rawStatus = meeting.status;
+  meeting.status = deriveLiveMeetingStatus(meeting);
   meeting.meetingLink = buildMeetingLink(meeting.meetingCode || meeting.meeting_code);
   meeting.hasPassword = !!meeting.password;
   // Do NOT leak the actual password back to callers — we already have hasPassword flag

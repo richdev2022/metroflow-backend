@@ -11,6 +11,7 @@ import swaggerUi from "swagger-ui-express";
 import { specs } from "./swagger";
 import { isOverdue } from "./utils/date";
 import logger from "./lib/logger";
+import { clientRequestErrorHandler } from "./lib/clientRequestErrors";
 import { corsOptions } from "./cors";
 
 // Sentry is initialized in instrument.ts which is imported first in the entry file
@@ -1471,20 +1472,17 @@ export async function createServer() {
   // VAPT MF-004 fix: the response no longer echoes err.message (raw
   // PostgreSQL/parser text leaked to clients here). Full detail is logged
   // and reported to Sentry; clients get a generic body.
-  app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
-    logger.error("❌ Unhandled Error:", err);
-    if (sentryInitialized) {
-      Sentry.captureException(err);
-    }
-    if (res.headersSent) {
-      return next(err);
-    }
-    res.status(500).json({
-      error: "Internal Server Error",
-      message: "Internal Server Error",
-      path: req.path
-    });
-  });
+  // Scanner noise (garbage bodies with Content-Encoding: br/gzip — see
+  // Sentry issue "Error POST / — Decompression failed") is classified as a
+  // CLIENT error by clientRequestErrorHandler: 4xx, warn log, NO Sentry.
+  // Genuine app faults keep the error log + Sentry capture + 500 path.
+  app.use(
+    clientRequestErrorHandler({
+      onUnhandled: (err) => {
+        if (sentryInitialized) Sentry.captureException(err);
+      },
+    }),
+  );
 
   return app;
 }

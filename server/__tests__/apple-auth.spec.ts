@@ -5,12 +5,17 @@ import crypto from "crypto";
  * APPLE SIGN-IN END-TO-END VERIFICATION (the "Failed to sign in with Apple"
  * regression).
  *
- * Root cause: the app's bundle id rotated to com.metricorex.personal
- * (ios/Runner.xcodeproj PRODUCT_BUNDLE_IDENTIFIER + android applicationId),
- * but verifyAppleIdentityToken only allowed com.metricorex.app — every real
- * Apple identity token (aud = com.metricorex.personal) failed the audience
- * check and POST /auth/apple answered 401 "Invalid or expired Apple identity
- * token".
+ * Metroflow ships TWO store apps from the same codebase — the BUSINESS app
+ * (bundle id com.metricorex.app) and the PERSONAL app (bundle id
+ * com.metricorex.personal, the id currently in ios/Runner.xcodeproj and
+ * android/app/build.gradle.kts).
+ *
+ * Root cause of the failure: verifyAppleIdentityToken only allowed
+ * com.metricorex.app, so every Apple identity token minted for the Personal
+ * app (aud = com.metricorex.personal) failed the audience check and
+ * POST /auth/apple answered 401 "Invalid or expired Apple identity token".
+ * Tokens from the Business app (aud = com.metricorex.app) were accepted all
+ * along — the union of BOTH apps' bundle ids is now enforced here.
  *
  * These tests mint REAL RS256 JWTs with node:crypto and verify the full
  * verification chain (JWKS fetch → kid match → signature → iss/aud/exp) the
@@ -96,7 +101,7 @@ afterEach(() => {
 });
 
 describe("verifyAppleIdentityToken — end-to-end audience/signature/expiry chain", () => {
-  it("accepts a real-shaped token for the CURRENT bundle id (com.metricorex.personal) — the sign-in regression", async () => {
+  it("accepts a real-shaped token for the PERSONAL app (com.metricorex.personal) — the sign-in regression", async () => {
     const key = makeKeyPair("TestKeyKid_1");
     axiosGet.mockResolvedValue({ data: { keys: [key.jwk] } });
     const result = await verify(mintToken(key, applePayload()));
@@ -106,7 +111,7 @@ describe("verifyAppleIdentityToken — end-to-end audience/signature/expiry chai
     expect(result!.isPrivateEmail).toBe(true);
   });
 
-  it("still accepts tokens from the LEGACY bundle id (com.metricorex.app) — older installed builds", async () => {
+  it("accepts tokens from the BUSINESS app (com.metricorex.app) — always was allowed, must stay allowed", async () => {
     const key = makeKeyPair("TestKeyKid_2");
     axiosGet.mockResolvedValue({ data: { keys: [key.jwk] } });
     const result = await verify(

@@ -15,7 +15,14 @@ import http2 from "http2";
  * Env (all required for activation, otherwise every send is a no-op):
  *   APNS_KEY_ID     — 10-char key id of the APNs auth key (ASC → Integrations → Keys)
  *   APNS_TEAM_ID    — Apple Developer team id
- *   APNS_BUNDLE_ID  — app bundle id the topic is set to (com.metricorex.app)
+ *   APNS_BUNDLE_ID  — app bundle id the topic is set to. NOTE: Metroflow
+ *                     ships TWO iOS apps (Business = com.metricorex.app,
+ *                     Personal = com.metricorex.personal); APNs topics are
+ *                     per-bundle, so this single env value only covers ONE
+ *                     app's VoIP rings. Devices registered while the OTHER
+ *                     app is deployed will not receive VoIP pushes until
+ *                     this is made per-bundle (device rows need the bundle
+ *                     id recorded and the topic picked per send).
  *   APNS_P8_KEY     — the .p8 key. Accepts the full PEM (BEGIN/END PRIVATE KEY)
  *                     or the raw base64 DER body (single line, .env-safe).
  *   APNS_ENV        — "production" (default) or "sandbox".

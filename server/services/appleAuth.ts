@@ -11,8 +11,9 @@ import logger from "../lib/logger";
  *   1. fetch + cache Apple's public keys (refreshed on TTL expiry or when a
  *      token references an unknown `kid` — Apple rotates keys occasionally),
  *   2. verify the RS256 signature with Node's built-in crypto (JWK import),
- *   3. enforce issuer (https://appleid.apple.com), audience (every bundle id
- *      this platform has shipped — see getAllowedAppleBundleIds) and expiry.
+ *   3. enforce issuer (https://appleid.apple.com), audience (the bundle id
+ *      of either shipped app — Business or Personal, see
+ *      getAllowedAppleBundleIds) and expiry.
  *
  * No extra dependencies: axios (already used for Google) + node:crypto.
  */
@@ -21,30 +22,32 @@ const APPLE_JWKS_URL = "https://appleid.apple.com/auth/keys";
 const APPLE_ISSUER = "https://appleid.apple.com";
 
 /**
- * Every iOS bundle id allowed to sign users in. The hardcoded fallbacks cover
- * every bundle id this platform has SHIPPED so a bundle-id rotation can never
- * brick sign-in when an env override is missing:
- *   · com.metricorex.app       — the original production Runner bundle id
- *                                (tokens from older installed builds still
- *                                carry it),
- *   · com.metricorex.personal  — the CURRENT bundle id in BOTH
+ * Every iOS bundle id allowed to sign users in. Metroflow ships TWO store
+ * apps from the same codebase — identity tokens from EITHER must verify:
+ *   · com.metricorex.app       — the BUSINESS app ("Metroflow" business
+ *                                mobile listing),
+ *   · com.metricorex.personal  — the PERSONAL app ("Metroflow Personal"
+ *                                listing; the bundle id currently in
  *                                ios/Runner.xcodeproj
- *                                (PRODUCT_BUNDLE_IDENTIFIER) and
- *                                android/app/build.gradle.kts (applicationId)
- *                                after the personal/business listing rename.
- *                                Apple identity tokens minted by today's app
- *                                carry aud = this value — the missing entry
- *                                here was THE sign-in failure ("Failed to
- *                                sign in with Apple": every token failed the
- *                                audience check → 401).
- * APPLE_BUNDLE_ID / APPLE_BUNDLE_IDS env overrides remain available for
- * future rotations/new targets.
+ *                                PRODUCT_BUNDLE_IDENTIFIER and
+ *                                android/app/build.gradle.kts
+ *                                applicationId).
+ * Both bundle ids are registered in the SAME Firebase/GCP project
+ * (android/app/google-services.json clients 0/1). Accepting the union here
+ * (env overrides APPLE_BUNDLE_ID / APPLE_BUNDLE_IDS may add more) means a
+ * token can never be rejected just because of which listing it was minted
+ * for — com.metricorex.personal missing from this list is what broke Apple
+ * sign-in with 401 "Invalid or expired Apple identity token" on Personal
+ * (post-rebrand) builds.
  */
 export function getAllowedAppleBundleIds(): string[] {
   const ids = [
     process.env.APPLE_BUNDLE_ID,
     ...(process.env.APPLE_BUNDLE_IDS || "").split(","),
+    // Business app bundle id.
     "com.metricorex.app",
+    // Personal app bundle id (current ios/Runner.xcodeproj + android
+    // applicationId).
     "com.metricorex.personal",
   ]
     .map((id) => String(id || "").trim())

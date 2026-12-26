@@ -70,8 +70,10 @@ export function secureHeaders(req: Request, res: Response, next: NextFunction) {
   // Referrer Policy
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
   
-  // Permissions Policy
-  res.setHeader("Permissions-Policy", "geolocation=(), microphone=(), camera=()");
+  // Permissions Policy — camera/mic must stay "(self)": blanket "()"
+  // (as once shipped) denies media for every visitor regardless of their
+  // browser permission settings, and this API also serves HTML surfaces.
+  res.setHeader("Permissions-Policy", "geolocation=(), microphone=(self), camera=(self)");
 
   // VAPT MF-009 fix: deny legacy Adobe cross-domain policy files.
   res.setHeader("X-Permitted-Cross-Domain-Policies", "none");

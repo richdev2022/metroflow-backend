@@ -5,6 +5,7 @@ import { AuthenticatedRequest } from "../middleware/auth";
 import { ApiResponse } from "@shared/api";
 import { logActivity } from "../services/activity";
 import { getSocketServer } from "../lib/socket";
+import { primaryClientUrl } from "../lib/client-urls";
 import { createNotification } from "../services/notifications";
 import { sendEmail, generateMeetingInvitationEmailHtml } from "../services/email";
 import {
@@ -79,9 +80,13 @@ async function pushMeetingInvite(
 
 // Helper to build a meeting link (for responses + emails)
 // Production-safe fallback: if CLIENT_URL is unset on the VPS, links used to
-// read http://localhost:8080 and were unreachable for invitees.
+// read http://localhost:8080 and were unreachable for invitees. The link MUST
+// open the application (app.metricorex.com) — the old || 'https://metricorex.com'
+// fallback sent invitation emails to the marketing site, where /meetings/<code>
+// is a dead end. primaryClientUrl() (server/lib/client-urls.ts) also normalizes
+// comma-separated CLIENT_URL lists before interpolation.
 function buildMeetingLink(meetingCode: string): string {
-  const baseUrl = process.env.CLIENT_URL || process.env.APP_BASE_URL || process.env.APP_URL || 'https://metricorex.com';
+  const baseUrl = primaryClientUrl('https://app.metricorex.com');
   return `${baseUrl}/meetings/${meetingCode}`;
 }
 
@@ -830,10 +835,17 @@ export const getMeetingByCode: RequestHandler = async (
 ) => {
   try {
     const { code } = req.params;
-    const businessId = req.user?.businessId;
 
+    // Join-by-link must behave EXACTLY like the public guest validate
+    // endpoint: anyone holding the code (email invitation, forwarded chat
+    // message, calendar entry) can open the meeting. Scoping by the caller's
+    // business_id made email invitations 404 with "Meeting Not Found" the
+    // moment the recipient sat in another business (or none) — while the
+    // same link worked when opened logged-out. Codes are unguessable; the
+    // code itself is the capability. Also accept the meeting UUID so
+    // legacy/external links that carry the id keep working.
     const result = await query(
-      `SELECT id, title, description, start_time as "startTime", end_time as "endTime", 
+      `SELECT id, title, description, start_time as "startTime", end_time as "endTime",
               timezone, created_by as "createdById", host_id as "hostId", co_host_id as "coHostId",
               status, meeting_code as "meetingCode", is_instant as "isInstant", password,
               max_participants as "maxParticipants", waiting_room_enabled as "waitingRoomEnabled",
@@ -842,8 +854,8 @@ export const getMeetingByCode: RequestHandler = async (
               recurrence_rule as "recurrenceRule", recurrence_parent_id as "recurrenceParentId",
               occurrence_index as "occurrenceIndex",
               created_at as "createdAt", updated_at as "updatedAt"
-       FROM meetings WHERE meeting_code = $1 AND business_id = $2`,
-      [code, businessId],
+       FROM meetings WHERE meeting_code = $1 OR id::text = $1`,
+      [code],
     );
 
     if (result.rows.length === 0) {
